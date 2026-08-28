@@ -38,9 +38,16 @@ export default function App() {
   const [textInput, setTextInput] = useState("");
   const [texts, setTexts] = useState([]);
   const [previewFile, setPreviewFile] = useState(null);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatMessages, setChatMessages] = useState([]);
+  const [chatInput, setChatInput] = useState("");
+  const [unreadCount, setUnreadCount] = useState(0);
   const wsRef = useRef(null);
   const dropRef = useRef(null);
   const fileInputRef = useRef(null);
+  const chatMessagesRef = useRef(null);
+  const chatOpenRef = useRef(false);
+  const clientId = useRef(crypto.randomUUID());
 
   const showToast = (msg, type = "success") => {
     setToast({ msg, type });
@@ -66,6 +73,10 @@ export default function App() {
       else if (msg.type === "cleared") setFiles([]);
       else if (msg.type === "text_message")
         setTexts((prev) => [msg.data, ...prev]);
+      else if (msg.type === "chat_message") {
+        setChatMessages((prev) => [...prev, msg.data]);
+        if (!chatOpenRef.current) setUnreadCount((prev) => prev + 1);
+      }
     };
   }, []);
 
@@ -83,6 +94,29 @@ export default function App() {
     connectWS();
     return () => wsRef.current?.close();
   }, [connectWS]);
+
+  useEffect(() => {
+    chatMessagesRef.current?.scrollTo({ top: chatMessagesRef.current.scrollHeight });
+  }, [chatMessages, chatOpen]);
+
+  const toggleChat = () => {
+    setChatOpen((prev) => {
+      const next = !prev;
+      chatOpenRef.current = next;
+      if (next) setUnreadCount(0);
+      return next;
+    });
+  };
+
+  const sendChat = async () => {
+    if (!chatInput.trim()) return;
+    await fetch(`${API}/chat/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: chatInput, client_id: clientId.current })
+    });
+    setChatInput("");
+  };
 
   const uploadFiles = async (fileList) => {
     if (!fileList.length) return;
@@ -289,6 +323,49 @@ export default function App() {
                 download
               >DOWNLOAD</a>
             </div>
+          </div>
+        </div>
+      )}
+
+      <button className="chat-fab" onClick={toggleChat}>
+        💬
+        {unreadCount > 0 && !chatOpen && (
+          <span className="chat-badge">{unreadCount}</span>
+        )}
+      </button>
+
+      {chatOpen && (
+        <div className="chat-panel">
+          <div className="chat-header">
+            <span className="section-title">CHAT</span>
+            <button className="preview-close" onClick={toggleChat}>✕</button>
+          </div>
+          <div className="chat-messages" ref={chatMessagesRef}>
+            {chatMessages.length === 0 ? (
+              <div className="empty">
+                <p>No messages yet.</p>
+              </div>
+            ) : (
+              chatMessages.map((m) => (
+                <div
+                  key={m.id}
+                  className={`chat-bubble ${m.client_id === clientId.current ? "mine" : "theirs"}`}
+                >
+                  <span>{m.text}</span>
+                  <span className="file-meta">{formatTime(m.sent_at)}</span>
+                </div>
+              ))
+            )}
+          </div>
+          <div className="chat-input-row">
+            <input
+              className="text-input"
+              placeholder="Type a message..."
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") sendChat(); }}
+            />
+            <button className="send-btn" onClick={sendChat}>SEND</button>
           </div>
         </div>
       )}

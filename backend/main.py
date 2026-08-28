@@ -111,6 +111,25 @@ async def send_text(request: Request):
     await broadcast(payload)
     return {"sent": True}
 
+@app.post("/chat/send")
+async def send_chat(request: Request):
+    body = await request.json()
+    text = body.get("text", "").strip()
+    client_id = body.get("client_id", "")
+    if not text:
+        return JSONResponse(status_code=400, content={"error": "Empty text"})
+    payload = {
+        "type": "chat_message",
+        "data": {
+            "id": uuid.uuid4().hex[:8],
+            "text": text,
+            "client_id": client_id,
+            "sent_at": time.time()
+        }
+    }
+    await broadcast(payload)
+    return {"sent": True}
+
 @app.get("/download/{filename}")
 async def download_file(filename: str):
     path = UPLOAD_DIR / filename
