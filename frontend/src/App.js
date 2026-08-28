@@ -15,6 +15,8 @@ function formatTime(ts) {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"]);
+
 function getIcon(ext) {
   const map = {
     ".pdf": "📄", ".png": "🖼️", ".jpg": "🖼️", ".jpeg": "🖼️",
@@ -35,6 +37,7 @@ export default function App() {
   const [progress, setProgress] = useState(0);
   const [textInput, setTextInput] = useState("");
   const [texts, setTexts] = useState([]);
+  const [previewFile, setPreviewFile] = useState(null);
   const wsRef = useRef(null);
   const dropRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -243,6 +246,12 @@ export default function App() {
                     <span className="file-meta">{formatSize(f.size)} · {formatTime(f.uploaded_at)}</span>
                   </div>
                   <div className="file-actions">
+                    {IMAGE_EXTS.has(f.extension) && (
+                      <button
+                        className="btn-dl"
+                        onClick={() => setPreviewFile(f)}
+                      >👁</button>
+                    )}
                     <a
                       className="btn-dl"
                       href={f.url || `${API}/download/${encodeURIComponent(f.filename)}`}
@@ -259,6 +268,29 @@ export default function App() {
 
       {toast && (
         <div className={`toast ${toast.type}`}>{toast.msg}</div>
+      )}
+
+      {previewFile && (
+        <div className="preview-overlay" onClick={() => setPreviewFile(null)}>
+          <div className="preview-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="preview-header">
+              <span className="file-name">{previewFile.name}</span>
+              <button className="preview-close" onClick={() => setPreviewFile(null)}>✕</button>
+            </div>
+            <img
+              className="preview-image"
+              src={previewFile.url || `${API}/download/${encodeURIComponent(previewFile.filename)}`}
+              alt={previewFile.name}
+            />
+            <div className="preview-footer">
+              <a
+                className="send-btn"
+                href={previewFile.url || `${API}/download/${encodeURIComponent(previewFile.filename)}`}
+                download
+              >DOWNLOAD</a>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
