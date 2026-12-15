@@ -619,3 +619,11 @@ body {
   }
   .chat-fab { bottom: 16px; right: 16px; }
 }
+
+/* upload groups */
+.batch { margin-bottom: 18px; }
+.batch-header { display: flex; align-items: center; justify-content: space-between; margin: 0 0 8px; }
+.batch-title { font-size: 0.78rem; letter-spacing: 0.08em; opacity: 0.75; text-transform: uppercase; }
+.batch-title .count { margin-left: 8px; }
+a.clear-btn { text-decoration: none; display: inline-block; }
+.header .clear-btn { margin-left: auto; margin-right: 12px; }

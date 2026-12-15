@@ -1,0 +1,275 @@
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { act } from "react-dom/test-utils";
+import App from "./App";
+
+class MockWebSocket {
+  static instances = [];
+
+  constructor(url) {
+    this.url = url;
+    this.onopen = null;
+    this.onclose = null;
+    this.onmessage = null;
+    this.closed = false;
+    MockWebSocket.instances.push(this);
+  }
+
+  close() {
+    this.closed = true;
+  }
+
+  emitOpen() {
+    if (this.onopen) this.onopen();
+  }
+
+  emitMessage(payload) {
+    if (this.onmessage) {
+      this.onmessage({ data: JSON.stringify(payload) });
+    }
+  }
+
+  emitClose() {
+    if (this.onclose) this.onclose();
+  }
+}
+
+describe("DropLink App", () => {
+  let container;
+  let root;
+
+  beforeEach(() => {
+    MockWebSocket.instances = [];
+    global.WebSocket = MockWebSocket;
+    global.IS_REACT_ACT_ENVIRONMENT = true;
+
+    if (!global.crypto) global.crypto = {};
+    global.crypto.randomUUID = jest.fn(() => "test-client-id");
+
+    Element.prototype.scrollTo = jest.fn();
+
+    Object.assign(navigator, {
+      clipboard: { writeText: jest.fn(() => Promise.resolve()) },
+    });
+
+    global.fetch = jest.fn(() =>
+      Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve([]),
+      })
+    );
+
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    jest.restoreAllMocks();
+  });
+
+  async function renderApp() {
+    await act(async () => {
+      root.render(<App />);
+    });
+    return MockWebSocket.instances[0];
+  }
+
+  test("renders header, empty state, and updates connection status via WebSocket", async () => {
+    const ws = await renderApp();
+    expect(container.textContent).toContain("DROPLINK");
+    expect(container.textContent).toContain("RECONNECTING...");
+    expect(container.textContent).toContain("No files yet. Drop something.");
+
+    await act(async () => {
+      ws.emitOpen();
+    });
+    expect(container.textContent).toContain("CONNECTED");
+  });
+
+  test("groups files by batch, shows ZIP link for multi-file batches, and handles delete", async () => {
+    const ws = await renderApp();
+    const batch = "1700000000";
+    const sampleFiles = [
+      {
+        id: `${batch}_a1_photo.png`,
+        name: "photo.png",
+        filename: `${batch}_a1_photo.png`,
+        size: 2048,
+        uploaded_at: 1700000000,
+        batch,
+        extension: ".png",
+      },
+      {
+        id: `${batch}_b2_notes.txt`,
+        name: "notes.txt",
+        filename: `${batch}_b2_notes.txt`,
+        size: 512,
+        uploaded_at: 1700000000,
+        batch,
+        extension: ".txt",
+      },
+    ];
+
+    await act(async () => {
+      ws.emitOpen();
+      ws.emitMessage({ type: "files", data: sampleFiles });
+    });
+
+    expect(container.textContent).toContain("photo.png");
+    expect(container.textContent).toContain("notes.txt");
+    expect(container.textContent).toContain("ZIP ↓");
+
+    // Image preview modal opens for .png and closes on click
+    const previewBtn = container.querySelector(".file-actions button.btn-dl");
+    expect(previewBtn).not.toBeNull();
+    await act(async () => {
+      previewBtn.click();
+    });
+    expect(container.querySelector(".preview-modal")).not.toBeNull();
+    await act(async () => {
+      container.querySelector(".preview-close").click();
+    });
+    expect(container.querySelector(".preview-modal")).toBeNull();
+
+    // Delete first file
+    const delBtn = container.querySelector(".file-actions button.btn-del");
+    await act(async () => {
+      delBtn.click();
+    });
+    expect(global.fetch).toHaveBeenCalledWith(
+      `/files/${encodeURIComponent(`${batch}_a1_photo.png`)}`,
+      { method: "DELETE" }
+    );
+
+    await act(async () => {
+      ws.emitMessage({
+        type: "deleted",
+        data: { filename: `${batch}_a1_photo.png` },
+      });
+    });
+    const fileListText = container.querySelector(".file-list").textContent;
+    expect(fileListText).not.toContain("photo.png");
+    expect(fileListText).toContain("notes.txt");
+  });
+
+  test("sends text share and renders incoming text_message", async () => {
+    const ws = await renderApp();
+    const textarea = container.querySelector("textarea.text-input");
+    const sendBtn = container.querySelector(".file-section button.send-btn");
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value"
+      ).set;
+      setter.call(textarea, "hello mobile");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await act(async () => {
+      sendBtn.click();
+    });
+
+    expect(global.fetch).toHaveBeenCalledWith("/send-text", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hello mobile" }),
+    });
+
+    await act(async () => {
+      ws.emitMessage({
+        type: "text_message",
+        data: { id: "t1", text: "hello mobile", sent_at: 1700000000 },
+      });
+    });
+    expect(container.textContent).toContain("hello mobile");
+  });
+
+  test("tracks unread chat badge and opens chat panel to display messages", async () => {
+    const ws = await renderApp();
+
+    await act(async () => {
+      ws.emitMessage({
+        type: "chat_message",
+        data: {
+          id: "m1",
+          text: "ping from phone",
+          client_id: "other-device",
+          sent_at: 1700000000,
+        },
+      });
+    });
+
+    const badge = container.querySelector(".chat-badge");
+    expect(badge).not.toBeNull();
+    expect(badge.textContent).toBe("1");
+
+    const fab = container.querySelector(".chat-fab");
+    await act(async () => {
+      fab.click();
+    });
+
+    expect(container.querySelector(".chat-panel")).not.toBeNull();
+    expect(container.querySelector(".chat-badge")).toBeNull();
+    expect(container.textContent).toContain("ping from phone");
+  });
+
+  test("mounts cleanly when crypto.randomUUID is unavailable (LAN HTTP)", async () => {
+    delete global.crypto.randomUUID;
+    await renderApp();
+    expect(container.textContent).toContain("DROPLINK");
+  });
+
+  test("deduplicates files when new_files arrives for an already-listed file", async () => {
+    const ws = await renderApp();
+    const file = {
+      id: "1700000000_a1_dup.txt",
+      name: "dup.txt",
+      filename: "1700000000_a1_dup.txt",
+      size: 100,
+      uploaded_at: 1700000000,
+      batch: "1700000000",
+      extension: ".txt",
+    };
+
+    await act(async () => {
+      ws.emitMessage({ type: "files", data: [file] });
+      ws.emitMessage({ type: "new_files", data: [file] });
+    });
+
+    expect(container.querySelectorAll(".file-card").length).toBe(1);
+  });
+
+  test("shows error toast when sendText fails", async () => {
+    global.fetch = jest.fn((url) => {
+      if (url === "/send-text") {
+        return Promise.resolve({ ok: false, status: 500 });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve([]) });
+    });
+
+    await renderApp();
+    const textarea = container.querySelector("textarea.text-input");
+    const sendBtn = container.querySelector(".file-section button.send-btn");
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value"
+      ).set;
+      setter.call(textarea, "will fail");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await act(async () => {
+      sendBtn.click();
+    });
+
+    expect(container.querySelector(".toast.error").textContent).toBe("Failed to send text");
+  });
+});

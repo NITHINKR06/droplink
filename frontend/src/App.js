@@ -15,6 +15,27 @@ function formatTime(ts) {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+function dayLabel(ts) {
+  const d = new Date(ts * 1000);
+  const today = new Date();
+  const yest = new Date();
+  yest.setDate(today.getDate() - 1);
+  if (d.toDateString() === today.toDateString()) return "Today";
+  if (d.toDateString() === yest.toDateString()) return "Yesterday";
+  return d.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
+}
+
+// Group files by upload batch (files dropped together), newest group first
+function groupFiles(files) {
+  const map = new Map();
+  files.forEach((f) => {
+    const key = f.batch || String(Math.floor(f.uploaded_at));
+    if (!map.has(key)) map.set(key, { batch: key, ts: Number(key) || f.uploaded_at, files: [] });
+    map.get(key).files.push(f);
+  });
+  return Array.from(map.values()).sort((a, b) => b.ts - a.ts);
+}
+
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"]);
 
 function getIcon(ext) {
@@ -26,6 +47,18 @@ function getIcon(ext) {
     ".csv": "📊", ".xlsx": "📊", ".apk": "📱",
   };
   return map[ext] || "📁";
+}
+
+function createClientId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export default function App() {
@@ -47,7 +80,7 @@ export default function App() {
   const fileInputRef = useRef(null);
   const chatMessagesRef = useRef(null);
   const chatOpenRef = useRef(false);
-  const clientId = useRef(crypto.randomUUID());
+  const clientId = useRef(createClientId());
 
   const showToast = (msg, type = "success") => {
     setToast({ msg, type });
@@ -67,7 +100,11 @@ export default function App() {
       const msg = JSON.parse(e.data);
       if (msg.type === "files") setFiles(msg.data);
       else if (msg.type === "new_files")
-        setFiles((prev) => [...msg.data, ...prev]);
+        setFiles((prev) => {
+          const seen = new Set(prev.map((f) => f.filename));
+          const fresh = msg.data.filter((f) => !seen.has(f.filename));
+          return [...fresh, ...prev];
+        });
       else if (msg.type === "deleted")
         setFiles((prev) => prev.filter((f) => f.filename !== msg.data.filename));
       else if (msg.type === "cleared") setFiles([]);
@@ -82,16 +119,25 @@ export default function App() {
 
   const sendText = async () => {
     if (!textInput.trim()) return;
-    await fetch(`${API}/send-text`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: textInput })
-    });
-    setTextInput("");
+    try {
+      const res = await fetch(`${API}/send-text`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: textInput })
+      });
+      if (!res.ok) throw new Error();
+      setTextInput("");
+    } catch {
+      showToast("Failed to send text", "error");
+    }
   };
 
   useEffect(() => {
     connectWS();
+    fetch(`${API}/files`)
+      .then((response) => response.json())
+      .then((initialFiles) => setFiles(initialFiles))
+      .catch(() => {});
     return () => wsRef.current?.close();
   }, [connectWS]);
 
@@ -110,13 +156,20 @@ export default function App() {
 
   const sendChat = async () => {
     if (!chatInput.trim()) return;
-    await fetch(`${API}/chat/send`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: chatInput, client_id: clientId.current })
-    });
-    setChatInput("");
+    try {
+      const res = await fetch(`${API}/chat/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: chatInput, client_id: clientId.current })
+      });
+      if (!res.ok) throw new Error();
+      setChatInput("");
+    } catch {
+      showToast("Failed to send message", "error");
+    }
   };
+
+  const uploadRef = useRef(null);
 
   const uploadFiles = async (fileList) => {
     if (!fileList.length) return;
@@ -132,7 +185,17 @@ export default function App() {
     xhr.onload = () => {
       setUploading(false);
       setProgress(0);
-      showToast(`${fileList.length} file(s) sent!`);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        showToast(`${fileList.length} file(s) sent!`);
+        fetch(`${API}/files`)
+          .then((response) => response.json())
+          .then((uploadedFiles) => setFiles(uploadedFiles))
+          .catch(() => {});
+      } else {
+        let msg = "Upload failed";
+        try { msg = JSON.parse(xhr.responseText).detail || msg; } catch (e) {}
+        showToast(msg, "error");
+      }
     };
     xhr.onerror = () => {
       setUploading(false);
@@ -140,6 +203,27 @@ export default function App() {
     };
     xhr.open("POST", `${API}/upload`);
     xhr.send(form);
+  };
+
+  uploadRef.current = uploadFiles;
+
+  // Ctrl+V / paste a screenshot or copied file anywhere on the page to send it
+  useEffect(() => {
+    const onPaste = (e) => {
+      if (["TEXTAREA", "INPUT"].includes(document.activeElement?.tagName)) return;
+      const pasted = e.clipboardData?.files;
+      if (pasted && pasted.length) {
+        e.preventDefault();
+        uploadRef.current(pasted);
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, []);
+
+  const copyLink = () => {
+    navigator.clipboard.writeText(window.location.origin + "/");
+    showToast("Link copied!");
   };
 
   const onDrop = (e) => {
@@ -152,14 +236,24 @@ export default function App() {
   const onDragLeave = () => setDragging(false);
 
   const deleteFile = async (filename) => {
-    await fetch(`${API}/files/${encodeURIComponent(filename)}`, { method: "DELETE" });
-    showToast("File removed");
+    try {
+      const res = await fetch(`${API}/files/${encodeURIComponent(filename)}`, { method: "DELETE" });
+      if (!res.ok) throw new Error();
+      showToast("File removed");
+    } catch {
+      showToast("Failed to remove file", "error");
+    }
   };
 
   const clearAll = async () => {
     if (!window.confirm("Clear all files?")) return;
-    await fetch(`${API}/files`, { method: "DELETE" });
-    showToast("All files cleared");
+    try {
+      const res = await fetch(`${API}/files`, { method: "DELETE" });
+      if (!res.ok) throw new Error();
+      showToast("All files cleared");
+    } catch {
+      showToast("Failed to clear files", "error");
+    }
   };
 
   return (
@@ -170,6 +264,7 @@ export default function App() {
           <span className="logo-icon">⬡</span>
           <span className="logo-text">DROP<span className="accent">LINK</span></span>
         </div>
+        <button className="clear-btn" onClick={copyLink}>COPY LINK</button>
         <div className={`status ${connected ? "online" : "offline"}`}>
           <span className="dot" />
           {connected ? "CONNECTED" : "RECONNECTING..."}
@@ -271,27 +366,41 @@ export default function App() {
               <p>No files yet. Drop something.</p>
             </div>
           ) : (
-            <div className="file-list">
-              {files.map((f) => (
-                <div className="file-card" key={f.filename}>
-                  <span className="file-icon">{getIcon(f.extension)}</span>
-                  <div className="file-info">
-                    <span className="file-name">{f.name}</span>
-                    <span className="file-meta">{formatSize(f.size)} · {formatTime(f.uploaded_at)}</span>
-                  </div>
-                  <div className="file-actions">
-                    {IMAGE_EXTS.has(f.extension) && (
-                      <button
-                        className="btn-dl"
-                        onClick={() => setPreviewFile(f)}
-                      >👁</button>
+            <div>
+              {groupFiles(files).map((g) => (
+                <div className="batch" key={g.batch}>
+                  <div className="batch-header">
+                    <span className="batch-title">
+                      {dayLabel(g.ts)} · {formatTime(g.ts)}
+                      <span className="count">{g.files.length}</span>
+                    </span>
+                    {g.files.length > 1 && (
+                      <a className="clear-btn" href={`${API}/download-zip/${g.batch}`} download>
+                        ZIP ↓
+                      </a>
                     )}
-                    <a
-                      className="btn-dl"
-                      href={f.url || `${API}/download/${encodeURIComponent(f.filename)}`}
-                      download
-                    >↓</a>
-                    <button className="btn-del" onClick={() => deleteFile(f.filename)}>✕</button>
+                  </div>
+                  <div className="file-list">
+                    {g.files.map((f) => (
+                      <div className="file-card" key={f.filename}>
+                        <span className="file-icon">{getIcon(f.extension)}</span>
+                        <div className="file-info">
+                          <span className="file-name">{f.name}</span>
+                          <span className="file-meta">{formatSize(f.size)}</span>
+                        </div>
+                        <div className="file-actions">
+                          {IMAGE_EXTS.has(f.extension) && (
+                            <button className="btn-dl" onClick={() => setPreviewFile(f)}>👁</button>
+                          )}
+                          <a
+                            className="btn-dl"
+                            href={f.url || `${API}/download/${encodeURIComponent(f.filename)}`}
+                            download
+                          >↓</a>
+                          <button className="btn-del" onClick={() => deleteFile(f.filename)}>✕</button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 </div>
               ))}
