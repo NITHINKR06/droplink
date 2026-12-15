@@ -81,14 +81,14 @@ describe("DropLink App", () => {
 
   test("renders header, empty state, and updates connection status via WebSocket", async () => {
     const ws = await renderApp();
-    expect(container.textContent).toContain("DROPLINK");
-    expect(container.textContent).toContain("RECONNECTING...");
-    expect(container.textContent).toContain("No files yet. Drop something.");
+    expect(container.textContent).toContain("DropLink");
+    expect(container.textContent).toContain("Reconnecting…");
+    expect(container.textContent).toContain("Nothing here yet.");
 
     await act(async () => {
       ws.emitOpen();
     });
-    expect(container.textContent).toContain("CONNECTED");
+    expect(container.textContent).toContain("Live");
   });
 
   test("groups files by batch, shows ZIP link for multi-file batches, and handles delete", async () => {
@@ -122,10 +122,10 @@ describe("DropLink App", () => {
 
     expect(container.textContent).toContain("photo.png");
     expect(container.textContent).toContain("notes.txt");
-    expect(container.textContent).toContain("ZIP ↓");
+    expect(container.textContent).toContain("DOWNLOAD ZIP");
 
     // Image preview modal opens for .png and closes on click
-    const previewBtn = container.querySelector(".file-actions button.btn-dl");
+    const previewBtn = container.querySelector(".file-actions button.preview-btn");
     expect(previewBtn).not.toBeNull();
     await act(async () => {
       previewBtn.click();
@@ -137,7 +137,7 @@ describe("DropLink App", () => {
     expect(container.querySelector(".preview-modal")).toBeNull();
 
     // Delete first file
-    const delBtn = container.querySelector(".file-actions button.btn-del");
+    const delBtn = container.querySelector(".file-actions button.del");
     await act(async () => {
       delBtn.click();
     });
@@ -160,7 +160,7 @@ describe("DropLink App", () => {
   test("sends text share and renders incoming text_message", async () => {
     const ws = await renderApp();
     const textarea = container.querySelector("textarea.text-input");
-    const sendBtn = container.querySelector(".file-section button.send-btn");
+    const sendBtn = container.querySelector(".send-text-btn");
 
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(
@@ -222,7 +222,7 @@ describe("DropLink App", () => {
   test("mounts cleanly when crypto.randomUUID is unavailable (LAN HTTP)", async () => {
     delete global.crypto.randomUUID;
     await renderApp();
-    expect(container.textContent).toContain("DROPLINK");
+    expect(container.textContent).toContain("DropLink");
   });
 
   test("deduplicates files when new_files arrives for an already-listed file", async () => {
@@ -255,7 +255,7 @@ describe("DropLink App", () => {
 
     await renderApp();
     const textarea = container.querySelector("textarea.text-input");
-    const sendBtn = container.querySelector(".file-section button.send-btn");
+    const sendBtn = container.querySelector(".send-text-btn");
 
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(
