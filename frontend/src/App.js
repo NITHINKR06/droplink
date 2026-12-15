@@ -38,15 +38,21 @@ function groupFiles(files) {
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"]);
 
-function getIcon(ext) {
-  const map = {
-    ".pdf": "📄", ".png": "🖼️", ".jpg": "🖼️", ".jpeg": "🖼️",
-    ".gif": "🖼️", ".mp4": "🎬", ".mp3": "🎵", ".zip": "📦",
-    ".rar": "📦", ".txt": "📝", ".doc": "📝", ".docx": "📝",
-    ".py": "🐍", ".js": "⚡", ".ts": "⚡", ".json": "📋",
-    ".csv": "📊", ".xlsx": "📊", ".apk": "📱",
-  };
-  return map[ext] || "📁";
+function getExtBadge(ext, name = "") {
+  const raw = (ext || (name.includes(".") ? "." + name.split(".").pop() : "")).replace(/^\./, "");
+  return (raw.slice(0, 4) || "FILE").toUpperCase();
+}
+
+function formatEta(loaded, total, startedAt) {
+  const elapsedSec = Math.max((Date.now() - startedAt) / 1000, 0.1);
+  const speed = loaded / elapsedSec;
+  if (!speed || !total) return "Calculating...";
+  const speedText = `${formatSize(speed)}/s`;
+  const remainingSec = Math.max(Math.round((total - loaded) / speed), 0);
+  if (remainingSec < 2) return `${speedText} · finishing up`;
+  if (remainingSec < 60) return `${speedText} · about ${remainingSec} seconds left`;
+  const mins = Math.ceil(remainingSec / 60);
+  return `${speedText} · about ${mins} min left`;
 }
 
 function createClientId() {
@@ -61,10 +67,30 @@ function createClientId() {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function ArrowTrayIcon() {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 4v12m0 0l-5-5m5 5l5-5M5 20h14" />
+    </svg>
+  );
+}
+
 export default function App() {
   const [files, setFiles] = useState([]);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadItems, setUploadItems] = useState([]);
+  const [uploadEta, setUploadEta] = useState("Preparing upload...");
   const [connected, setConnected] = useState(false);
   const [toast, setToast] = useState(null);
   const [progress, setProgress] = useState(0);
@@ -76,6 +102,7 @@ export default function App() {
   const [chatInput, setChatInput] = useState("");
   const [unreadCount, setUnreadCount] = useState(0);
   const wsRef = useRef(null);
+  const xhrRef = useRef(null);
   const dropRef = useRef(null);
   const fileInputRef = useRef(null);
   const chatMessagesRef = useRef(null);
@@ -123,7 +150,7 @@ export default function App() {
       const res = await fetch(`${API}/send-text`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: textInput })
+        body: JSON.stringify({ text: textInput }),
       });
       if (!res.ok) throw new Error();
       setTextInput("");
@@ -160,7 +187,7 @@ export default function App() {
       const res = await fetch(`${API}/chat/send`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: chatInput, client_id: clientId.current })
+        body: JSON.stringify({ text: chatInput, client_id: clientId.current }),
       });
       if (!res.ok) throw new Error();
       setChatInput("");
@@ -172,21 +199,60 @@ export default function App() {
   const uploadRef = useRef(null);
 
   const uploadFiles = async (fileList) => {
-    if (!fileList.length) return;
+    const items = Array.from(fileList || []);
+    if (!items.length) return;
+
+    const startedAt = Date.now();
+    const totalBytes = items.reduce((sum, f) => sum + (f.size || 0), 0);
     setUploading(true);
     setProgress(0);
+    setUploadEta("Starting upload...");
+    setUploadItems(
+      items.map((f, idx) => ({
+        id: `${f.name}-${idx}`,
+        name: f.name,
+        size: f.size || 0,
+        ext: getExtBadge("", f.name),
+        progress: 0,
+      }))
+    );
+
     const form = new FormData();
-    Array.from(fileList).forEach((f) => form.append("files", f));
+    items.forEach((f) => form.append("files", f));
 
     const xhr = new XMLHttpRequest();
+    xhrRef.current = xhr;
+
     xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) setProgress(Math.round((e.loaded / e.total) * 100));
+      if (!e.lengthComputable) return;
+      const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+      setProgress(pct);
+      setUploadEta(formatEta(e.loaded, totalBytes || e.total, startedAt));
+
+      let remaining = e.loaded;
+      setUploadItems(
+        items.map((f, idx) => {
+          const size = Math.max(f.size || 1, 1);
+          const itemLoaded = Math.max(0, Math.min(size, remaining));
+          remaining = Math.max(0, remaining - size);
+          return {
+            id: `${f.name}-${idx}`,
+            name: f.name,
+            size: f.size || 0,
+            ext: getExtBadge("", f.name),
+            progress: Math.round((itemLoaded / size) * 100),
+          };
+        })
+      );
     };
+
     xhr.onload = () => {
+      xhrRef.current = null;
       setUploading(false);
       setProgress(0);
+      setUploadItems([]);
       if (xhr.status >= 200 && xhr.status < 300) {
-        showToast(`${fileList.length} file(s) sent!`);
+        showToast(`${items.length} file(s) sent!`);
         fetch(`${API}/files`)
           .then((response) => response.json())
           .then((uploadedFiles) => setFiles(uploadedFiles))
@@ -197,15 +263,32 @@ export default function App() {
         showToast(msg, "error");
       }
     };
+
     xhr.onerror = () => {
+      xhrRef.current = null;
       setUploading(false);
+      setProgress(0);
+      setUploadItems([]);
       showToast("Upload failed", "error");
     };
+
+    xhr.onabort = () => {
+      xhrRef.current = null;
+      setUploading(false);
+      setProgress(0);
+      setUploadItems([]);
+      showToast("Upload cancelled", "error");
+    };
+
     xhr.open("POST", `${API}/upload`);
     xhr.send(form);
   };
 
   uploadRef.current = uploadFiles;
+
+  const cancelUpload = () => {
+    xhrRef.current?.abort();
+  };
 
   // Ctrl+V / paste a screenshot or copied file anywhere on the page to send it
   useEffect(() => {
@@ -220,6 +303,8 @@ export default function App() {
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
   }, []);
+
+  const shareHost = window.location.host || "droplink.app";
 
   const copyLink = () => {
     navigator.clipboard.writeText(window.location.origin + "/");
@@ -258,156 +343,227 @@ export default function App() {
 
   return (
     <div className="app">
-      <div className="scanlines" />
-      <header className="header">
-        <div className="logo">
-          <span className="logo-icon">⬡</span>
-          <span className="logo-text">DROP<span className="accent">LINK</span></span>
-        </div>
-        <button className="clear-btn" onClick={copyLink}>COPY LINK</button>
-        <div className={`status ${connected ? "online" : "offline"}`}>
-          <span className="dot" />
-          {connected ? "CONNECTED" : "RECONNECTING..."}
-        </div>
-      </header>
-
-      <main className="main">
-        {/* Drop Zone */}
-        <div
-          ref={dropRef}
-          className={`dropzone ${dragging ? "dragging" : ""} ${uploading ? "uploading" : ""}`}
-          onDrop={onDrop}
-          onDragOver={onDragOver}
-          onDragLeave={onDragLeave}
-          onClick={() => !uploading && fileInputRef.current.click()}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            style={{ display: "none" }}
-            onChange={(e) => uploadFiles(e.target.files)}
-          />
-          {uploading ? (
-            <div className="upload-progress">
-              <div className="progress-ring">
-                <svg viewBox="0 0 80 80">
-                  <circle cx="40" cy="40" r="34" className="ring-bg" />
-                  <circle
-                    cx="40" cy="40" r="34"
-                    className="ring-fill"
-                    strokeDasharray={`${2 * Math.PI * 34}`}
-                    strokeDashoffset={`${2 * Math.PI * 34 * (1 - progress / 100)}`}
-                  />
-                </svg>
-                <span className="ring-label">{progress}%</span>
-              </div>
-              <p>Transmitting...</p>
-            </div>
-          ) : (
-            <div className="drop-content">
-              <div className="drop-icon">⬆</div>
-              <p className="drop-title">Drop files here</p>
-              <p className="drop-sub">or tap to browse · PC ⟷ Mobile</p>
-            </div>
+      <div className={`container ${uploading ? "uploading-container" : ""}`}>
+        <header className="header">
+          <div className="logo">
+            <span className="logo-badge"><ArrowTrayIcon /></span>
+            <span>DropLink</span>
+          </div>
+          <div className={`status ${connected ? "online" : "offline"}`}>
+            <span className="dot" />
+            <span>{uploading ? "Uploading…" : connected ? "Live" : "Reconnecting…"}</span>
+          </div>
+          {!uploading && (
+            <button className="btn-outline" onClick={copyLink}>Copy link</button>
           )}
-        </div>
+        </header>
 
-        {/* Text Share */}
-        <div className="file-section">
-          <div className="section-header">
-            <span className="section-title">SEND TEXT</span>
-          </div>
-          <div style={{ display: "flex", gap: "8px" }}>
-            <textarea
-              className="text-input"
-              placeholder="Type or paste text, links, notes..."
-              value={textInput}
-              onChange={(e) => setTextInput(e.target.value)}
-              rows={3}
-            />
-            <button className="send-btn" onClick={sendText}>SEND</button>
-          </div>
+        {uploading ? (
+          <main>
+            <section className="upload-hero">
+              <div className="upload-pct">{progress}%</div>
+              <h1 className="upload-heading">
+                Sending {uploadItems.length} {uploadItems.length === 1 ? "file" : "files"}
+              </h1>
+              <p className="upload-eta">{uploadEta}</p>
+            </section>
 
-          {texts.length > 0 && (
-            <div className="file-list" style={{ marginTop: "12px" }}>
-              {texts.map((t) => (
-                <div className="file-card" key={t.id}>
-                  <span className="file-icon">💬</span>
-                  <div className="file-info">
-                    <span className="file-name" style={{ whiteSpace: "normal", wordBreak: "break-all" }}>
-                      {t.text}
-                    </span>
-                    <span className="file-meta">{formatTime(t.sent_at)}</span>
-                  </div>
-                  <button
-                    className="btn-dl"
-                    style={{ fontSize: "0.75rem", width: "auto", padding: "0 10px" }}
-                    onClick={() => { navigator.clipboard.writeText(t.text); showToast("Copied!"); }}
-                  >COPY</button>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* File List */}
-        <div className="file-section">
-          <div className="section-header">
-            <span className="section-title">FILES <span className="count">{files.length}</span></span>
-            {files.length > 0 && (
-              <button className="clear-btn" onClick={clearAll}>CLEAR ALL</button>
-            )}
-          </div>
-
-          {files.length === 0 ? (
-            <div className="empty">
-              <span className="empty-icon">◈</span>
-              <p>No files yet. Drop something.</p>
-            </div>
-          ) : (
-            <div>
-              {groupFiles(files).map((g) => (
-                <div className="batch" key={g.batch}>
-                  <div className="batch-header">
-                    <span className="batch-title">
-                      {dayLabel(g.ts)} · {formatTime(g.ts)}
-                      <span className="count">{g.files.length}</span>
-                    </span>
-                    {g.files.length > 1 && (
-                      <a className="clear-btn" href={`${API}/download-zip/${g.batch}`} download>
-                        ZIP ↓
-                      </a>
-                    )}
-                  </div>
-                  <div className="file-list">
-                    {g.files.map((f) => (
-                      <div className="file-card" key={f.filename}>
-                        <span className="file-icon">{getIcon(f.extension)}</span>
-                        <div className="file-info">
-                          <span className="file-name">{f.name}</span>
-                          <span className="file-meta">{formatSize(f.size)}</span>
-                        </div>
-                        <div className="file-actions">
-                          {IMAGE_EXTS.has(f.extension) && (
-                            <button className="btn-dl" onClick={() => setPreviewFile(f)}>👁</button>
-                          )}
-                          <a
-                            className="btn-dl"
-                            href={f.url || `${API}/download/${encodeURIComponent(f.filename)}`}
-                            download
-                          >↓</a>
-                          <button className="btn-del" onClick={() => deleteFile(f.filename)}>✕</button>
-                        </div>
+            <div className="upload-list">
+              {uploadItems.map((item) => {
+                const done = item.progress >= 100;
+                return (
+                  <div className="upload-card" key={item.id}>
+                    <div className="upload-card-top">
+                      <div className="ext-tile">{item.ext}</div>
+                      <div className="file-info">
+                        <span className="file-name">{item.name}</span>
+                        <span className="file-meta">{formatSize(item.size)}</span>
                       </div>
-                    ))}
+                      <span className={`upload-status-label ${done ? "done" : ""}`}>
+                        {done ? "Done" : `${item.progress}%`}
+                      </span>
+                    </div>
+                    <div className="progress-track">
+                      <div
+                        className={`progress-fill ${done ? "done" : ""}`}
+                        style={{ width: `${item.progress}%` }}
+                      />
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
-          )}
-        </div>
-      </main>
+
+            <div className="link-bar">
+              <span className="link-bar-text">{shareHost} · ready to share</span>
+              <button className="btn-violet" onClick={copyLink}>
+                <span className="copy-full">Copy link</span>
+                <span className="copy-short">Copy</span>
+              </button>
+            </div>
+
+            <div className="upload-actions">
+              <button className="btn-outline" onClick={cancelUpload}>Cancel upload</button>
+            </div>
+          </main>
+        ) : (
+          <main>
+            <section className="hero">
+              <h1 className="hero-title">
+                Drop it.<br />
+                <span className="accent">Share the link.</span>
+              </h1>
+              <p className="hero-sub">
+                No login, no pairing. Anyone with your link sees every file and downloads in one tap.
+              </p>
+
+              <div
+                ref={dropRef}
+                className={`dropzone ${dragging ? "dragging" : ""}`}
+                onDrop={onDrop}
+                onDragOver={onDragOver}
+                onDragLeave={onDragLeave}
+                onClick={() => fileInputRef.current.click()}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  style={{ display: "none" }}
+                  onChange={(e) => uploadFiles(e.target.files)}
+                />
+                <div className="drop-circle"><ArrowTrayIcon /></div>
+                <p className="drop-title drop-title-desktop">Drop files here</p>
+                <p className="drop-title drop-title-mobile">Tap to choose files</p>
+                <p className="drop-hint">or click to browse · paste with Ctrl+V · folders welcome</p>
+              </div>
+
+              <div className="link-bar">
+                <span className="link-bar-text">{shareHost}</span>
+                <button className="btn-violet" onClick={copyLink}>
+                  <span className="copy-full">Copy link</span>
+                  <span className="copy-short">Copy</span>
+                </button>
+              </div>
+            </section>
+
+            <div className="divider" />
+
+            {/* File Timeline */}
+            <section className="files-section">
+              {files.length > 0 && (
+                <div className="section-bar">
+                  <span className="section-heading">
+                    Files <span className="count-badge">{files.length}</span>
+                  </span>
+                  <button className="btn-outline danger" onClick={clearAll}>Clear all</button>
+                </div>
+              )}
+
+              {files.length === 0 ? (
+                <div className="empty">Nothing here yet. Drop files above to share.</div>
+              ) : (
+                <div>
+                  {groupFiles(files).map((g) => (
+                    <div className="batch" key={g.batch}>
+                      <div className="batch-header">
+                        <div className="batch-title-wrap">
+                          <span className="batch-title">{dayLabel(g.ts)} · {formatTime(g.ts)}</span>
+                          <span className="count-badge">
+                            {g.files.length} {g.files.length === 1 ? "file" : "files"}
+                          </span>
+                        </div>
+                        {g.files.length > 1 && (
+                          <>
+                            <a className="zip-pill" href={`${API}/download-zip/${g.batch}`} download>
+                              DOWNLOAD ZIP
+                            </a>
+                            <a className="zip-mobile-link" href={`${API}/download-zip/${g.batch}`} download>
+                              ZIP ALL
+                            </a>
+                          </>
+                        )}
+                      </div>
+                      <div className="file-list">
+                        {g.files.map((f) => (
+                          <div className="file-card" key={f.filename}>
+                            <div className="ext-tile">{getExtBadge(f.extension, f.name)}</div>
+                            <div className="file-info">
+                              <span className="file-name">{f.name}</span>
+                              <span className="file-meta">{formatSize(f.size)}</span>
+                            </div>
+                            <div className="file-actions">
+                              {IMAGE_EXTS.has(f.extension) && (
+                                <button
+                                  className="btn-icon-ghost preview-btn"
+                                  aria-label={`Preview ${f.name}`}
+                                  onClick={() => setPreviewFile(f)}
+                                >
+                                  👁
+                                </button>
+                              )}
+                              <a
+                                className="btn-lime-sq"
+                                aria-label={`Download ${f.name}`}
+                                href={f.url || `${API}/download/${encodeURIComponent(f.filename)}`}
+                                download
+                              >
+                                <ArrowTrayIcon />
+                              </a>
+                              <button
+                                className="btn-icon-ghost del"
+                                aria-label={`Delete ${f.name}`}
+                                onClick={() => deleteFile(f.filename)}
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Text Share */}
+            <section className="text-share-section">
+              <div className="section-heading">Send text</div>
+              <div className="text-share-row">
+                <textarea
+                  className="text-input"
+                  placeholder="Type or paste text, links, notes..."
+                  value={textInput}
+                  onChange={(e) => setTextInput(e.target.value)}
+                  rows={2}
+                />
+                <button className="btn-lime-pill send-text-btn" onClick={sendText}>Send</button>
+              </div>
+
+              {texts.length > 0 && (
+                <div className="file-list" style={{ marginTop: "12px" }}>
+                  {texts.map((t) => (
+                    <div className="file-card" key={t.id}>
+                      <div className="ext-tile">TXT</div>
+                      <div className="file-info">
+                        <span className="file-name text-card-content">{t.text}</span>
+                        <span className="file-meta">{formatTime(t.sent_at)}</span>
+                      </div>
+                      <button
+                        className="btn-outline"
+                        onClick={() => { navigator.clipboard.writeText(t.text); showToast("Copied!"); }}
+                      >
+                        Copy
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </main>
+        )}
+      </div>
 
       {toast && (
         <div className={`toast ${toast.type}`}>{toast.msg}</div>
@@ -418,7 +574,7 @@ export default function App() {
           <div className="preview-modal" onClick={(e) => e.stopPropagation()}>
             <div className="preview-header">
               <span className="file-name">{previewFile.name}</span>
-              <button className="preview-close" onClick={() => setPreviewFile(null)}>✕</button>
+              <button className="btn-icon-ghost preview-close" onClick={() => setPreviewFile(null)}>✕</button>
             </div>
             <img
               className="preview-image"
@@ -427,16 +583,18 @@ export default function App() {
             />
             <div className="preview-footer">
               <a
-                className="send-btn"
+                className="btn-lime-pill"
                 href={previewFile.url || `${API}/download/${encodeURIComponent(previewFile.filename)}`}
                 download
-              >DOWNLOAD</a>
+              >
+                Download
+              </a>
             </div>
           </div>
         </div>
       )}
 
-      <button className="chat-fab" onClick={toggleChat}>
+      <button className="chat-fab" aria-label="Toggle chat" onClick={toggleChat}>
         💬
         {unreadCount > 0 && !chatOpen && (
           <span className="chat-badge">{unreadCount}</span>
@@ -446,14 +604,12 @@ export default function App() {
       {chatOpen && (
         <div className="chat-panel">
           <div className="chat-header">
-            <span className="section-title">CHAT</span>
-            <button className="preview-close" onClick={toggleChat}>✕</button>
+            <span className="section-heading">Chat</span>
+            <button className="btn-icon-ghost" onClick={toggleChat}>✕</button>
           </div>
           <div className="chat-messages" ref={chatMessagesRef}>
             {chatMessages.length === 0 ? (
-              <div className="empty">
-                <p>No messages yet.</p>
-              </div>
+              <div className="empty">No messages yet.</div>
             ) : (
               chatMessages.map((m) => (
                 <div
@@ -474,7 +630,7 @@ export default function App() {
               onChange={(e) => setChatInput(e.target.value)}
               onKeyDown={(e) => { if (e.key === "Enter") sendChat(); }}
             />
-            <button className="send-btn" onClick={sendChat}>SEND</button>
+            <button className="btn-lime-pill" onClick={sendChat}>Send</button>
           </div>
         </div>
       )}
