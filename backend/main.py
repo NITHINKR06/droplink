@@ -18,8 +18,11 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.background import BackgroundTask
 
+BASE_DIR = Path(__file__).resolve().parent
+
 # Use /tmp/uploads on hosted platforms (Render/Railway), local otherwise
-UPLOAD_DIR = Path(os.environ.get("UPLOAD_DIR", "uploads"))
+_raw_upload_dir = Path(os.environ.get("UPLOAD_DIR", "uploads"))
+UPLOAD_DIR = _raw_upload_dir if _raw_upload_dir.is_absolute() else BASE_DIR / _raw_upload_dir
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 # Auto-delete files older than N hours (0 = keep forever)
@@ -451,6 +454,6 @@ async def clear_all():
 
 
 # Serve built React frontend — must be LAST
-STATIC_DIR = Path("static")
+STATIC_DIR = BASE_DIR / "static"
 if STATIC_DIR.exists():
-    app.mount("/", StaticFiles(directory="static", html=True), name="static")
+    app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")

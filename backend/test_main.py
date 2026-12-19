@@ -341,6 +341,16 @@ class DropLinkBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("droplink_files_stored", text)
         self.assertIn("text/plain", headers.get("content-type", ""))
 
+    async def test_static_and_upload_dirs_resolve_relative_to_backend_file(self):
+        expected_base = Path(main.__file__).resolve().parent
+        self.assertEqual(main.BASE_DIR, expected_base)
+        self.assertEqual(main.STATIC_DIR, expected_base / "static")
+        self.assertEqual(main.UPLOAD_DIR, self.upload_path)
+        if main.STATIC_DIR.exists():
+            status, headers, _ = await asgi_request("GET", "/")
+            self.assertEqual(status, 200)
+            self.assertIn("text/html", headers.get("content-type", ""))
+
 
 if __name__ == "__main__":
     unittest.main()
