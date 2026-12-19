@@ -55,6 +55,57 @@ function formatEta(loaded, total, startedAt) {
   return `${speedText} · about ${mins} min left`;
 }
 
+function readDirectoryEntries(reader) {
+  return new Promise((resolve) => {
+    const all = [];
+    const readNext = () => {
+      reader.readEntries(
+        (batch) => {
+          if (!batch || batch.length === 0) {
+            resolve(all);
+            return;
+          }
+          all.push(...batch);
+          readNext();
+        },
+        () => resolve(all)
+      );
+    };
+    readNext();
+  });
+}
+
+async function readEntryFiles(entry) {
+  if (!entry) return [];
+  if (entry.isFile) {
+    return new Promise((resolve) => {
+      entry.file(
+        (file) => resolve([file]),
+        () => resolve([])
+      );
+    });
+  }
+  if (entry.isDirectory) {
+    const entries = await readDirectoryEntries(entry.createReader());
+    const nested = await Promise.all(entries.map(readEntryFiles));
+    return nested.flat();
+  }
+  return [];
+}
+
+export async function collectDroppedFiles(dataTransfer) {
+  const items = Array.from(dataTransfer?.items || []);
+  const entries = items
+    .map((item) => (typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null))
+    .filter(Boolean);
+
+  if (entries.length > 0) {
+    const nested = await Promise.all(entries.map(readEntryFiles));
+    return nested.flat();
+  }
+  return Array.from(dataTransfer?.files || []);
+}
+
 function createClientId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
@@ -402,10 +453,11 @@ export default function App() {
     copyText(window.location.origin + "/", "Link copied!");
   };
 
-  const onDrop = (e) => {
+  const onDrop = async (e) => {
     e.preventDefault();
     setDragging(false);
-    uploadFiles(e.dataTransfer.files);
+    const dropped = await collectDroppedFiles(e.dataTransfer);
+    if (dropped.length) uploadFiles(dropped);
   };
 
   const onDragOver = (e) => { e.preventDefault(); setDragging(true); };
