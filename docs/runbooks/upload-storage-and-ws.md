@@ -47,3 +47,12 @@
 ### Recovery
 1. Verify clients are using exponential backoff with jitter (prevents thundering-herd reconnects).
 2. Restart the service if file descriptors are exhausted, then verify `GET /health/ready` returns `200`.
+
+---
+
+## 3. Monitoring Stack Quick Commands
+
+- Start stack: `docker compose -f docker-compose.monitoring.yml up -d`
+- Check status: `docker compose -f docker-compose.monitoring.yml ps`
+- Stop stack: `docker compose -f docker-compose.monitoring.yml down`
+- Default UIs: DropLink (`:8000`), Prometheus (`:9091`), Alertmanager (`:9094`), Grafana (`:3002`).

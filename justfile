@@ -24,3 +24,19 @@ smoke:
 # Run Locust load benchmark against running server
 bench:
   ./scripts/run_benchmarks.sh
+
+# Start DropLink + Prometheus + Alertmanager + Grafana monitoring stack
+monitor-up:
+  docker compose -f docker-compose.monitoring.yml up -d
+
+# Stop monitoring stack
+monitor-down:
+  docker compose -f docker-compose.monitoring.yml down
+
+# Start DropLink + Toxiproxy fault-injection stack
+fault-up:
+  docker compose -f docker-compose.fault.yml up -d
+
+# Stop fault-injection stack
+fault-down:
+  docker compose -f docker-compose.fault.yml down
