@@ -175,11 +175,17 @@ describe("DropLink App", () => {
       sendBtn.click();
     });
 
-    expect(global.fetch).toHaveBeenCalledWith("/send-text", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "hello mobile" }),
-    });
+    expect(global.fetch).toHaveBeenCalledWith(
+      "/send-text",
+      expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({
+          "Content-Type": "application/json",
+          "Idempotency-Key": expect.any(String),
+        }),
+        body: JSON.stringify({ text: "hello mobile" }),
+      })
+    );
 
     await act(async () => {
       ws.emitMessage({
@@ -271,5 +277,43 @@ describe("DropLink App", () => {
     });
 
     expect(container.querySelector(".toast.error").textContent).toBe("Failed to send text");
+  });
+
+  test("reconnects WebSocket with exponential backoff on close", async () => {
+    jest.useFakeTimers();
+    const randomSpy = jest.spyOn(Math, "random").mockReturnValue(0);
+    try {
+      const ws1 = await renderApp();
+      expect(MockWebSocket.instances.length).toBe(1);
+
+      await act(async () => {
+        ws1.emitClose();
+      });
+
+      await act(async () => {
+        jest.advanceTimersByTime(999);
+      });
+      expect(MockWebSocket.instances.length).toBe(1);
+
+      await act(async () => {
+        jest.advanceTimersByTime(1);
+      });
+      expect(MockWebSocket.instances.length).toBe(2);
+
+      // Second consecutive close doubles delay to 2000ms
+      await act(async () => {
+        MockWebSocket.instances[1].emitClose();
+        jest.advanceTimersByTime(1999);
+      });
+      expect(MockWebSocket.instances.length).toBe(2);
+
+      await act(async () => {
+        jest.advanceTimersByTime(1);
+      });
+      expect(MockWebSocket.instances.length).toBe(3);
+    } finally {
+      randomSpy.mockRestore();
+      jest.useRealTimers();
+    }
   });
 });

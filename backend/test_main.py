@@ -86,7 +86,10 @@ class DropLinkBackendTests(unittest.IsolatedAsyncioTestCase):
         self.orig_max_mb = main.MAX_FILE_MB
         main.UPLOAD_DIR = self.upload_path
         main.MAX_FILE_MB = 0
+        main.MIN_FREE_MB = 0
         main.connected_clients.clear()
+        main._idempotency_store.clear()
+        main._idempotency_locks.clear()
 
     def tearDown(self):
         main.UPLOAD_DIR = self.orig_upload_dir
@@ -278,6 +281,65 @@ class DropLinkBackendTests(unittest.IsolatedAsyncioTestCase):
         await in_queue.put({"type": "websocket.disconnect", "code": 1000})
         await asyncio.wait_for(ws_task, timeout=2)
         self.assertEqual(len(main.connected_clients), 0)
+
+    async def test_part_files_are_hidden_from_listing_and_downloads(self):
+        part_file = self.upload_path / ".1700000000_abc123_incomplete.bin.part"
+        part_file.write_bytes(b"partial")
+
+        status, _, body = await asgi_request("GET", "/files")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), [])
+
+        status, _, _ = await asgi_request("GET", f"/download/{part_file.name}")
+        self.assertEqual(status, 404)
+
+    async def test_idempotency_key_prevents_duplicate_uploads_and_messages(self):
+        headers, mp_body = build_multipart([("retry.txt", b"payload", "text/plain")])
+        idem_headers = headers + [(b"idempotency-key", b"upload-key-1")]
+
+        s1, _, b1 = await asgi_request("POST", "/upload", body=mp_body, headers=idem_headers)
+        s2, _, b2 = await asgi_request("POST", "/upload", body=mp_body, headers=idem_headers)
+        self.assertEqual(s1, 200)
+        self.assertEqual(s2, 200)
+        self.assertEqual(json.loads(b1), json.loads(b2))
+
+        _, _, files_body = await asgi_request("GET", "/files")
+        self.assertEqual(len(json.loads(files_body)), 1)
+
+        msg_headers = [
+            (b"content-type", b"application/json"),
+            (b"idempotency-key", b"text-key-1"),
+        ]
+        s1, _, tb1 = await asgi_request(
+            "POST", "/send-text", body=json.dumps({"text": "once"}).encode("utf-8"), headers=msg_headers
+        )
+        s2, _, tb2 = await asgi_request(
+            "POST", "/send-text", body=json.dumps({"text": "once"}).encode("utf-8"), headers=msg_headers
+        )
+        self.assertEqual((s1, s2), (200, 200))
+        self.assertEqual(json.loads(tb1), json.loads(tb2))
+
+    async def test_health_ready_and_prometheus_metrics(self):
+        status, _, body = await asgi_request("GET", "/health/ready")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["status"], "ready")
+
+        orig_min = main.MIN_FREE_MB
+        try:
+            main.MIN_FREE_MB = 10**12  # impossibly high threshold
+            status, _, body = await asgi_request("GET", "/health/ready")
+            self.assertEqual(status, 503)
+            self.assertEqual(json.loads(body)["status"], "not_ready")
+        finally:
+            main.MIN_FREE_MB = orig_min
+
+        status, headers, metrics_body = await asgi_request("GET", "/metrics")
+        self.assertEqual(status, 200)
+        text = metrics_body.decode("utf-8")
+        self.assertIn("droplink_http_requests_total", text)
+        self.assertIn("droplink_ws_connections", text)
+        self.assertIn("droplink_files_stored", text)
+        self.assertIn("text/plain", headers.get("content-type", ""))
 
 
 if __name__ == "__main__":

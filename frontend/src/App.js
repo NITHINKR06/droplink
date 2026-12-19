@@ -67,6 +67,37 @@ function createClientId() {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+  if (typeof AbortController === "undefined") {
+    return fetch(url, options);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchFilesWithRetry(retries = 2) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetchWithTimeout(`${API}/files`, {}, 8000);
+      if (res.ok) return await res.json();
+      if (res.status < 500) throw new Error(`HTTP ${res.status}`);
+      lastErr = new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      lastErr = err;
+    }
+    if (attempt < retries) {
+      await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
+}
+
 function ArrowTrayIcon() {
   return (
     <svg
@@ -102,6 +133,9 @@ export default function App() {
   const [chatInput, setChatInput] = useState("");
   const [unreadCount, setUnreadCount] = useState(0);
   const wsRef = useRef(null);
+  const wsAttemptRef = useRef(0);
+  const wsRetryTimerRef = useRef(null);
+  const unmountedRef = useRef(false);
   const xhrRef = useRef(null);
   const dropRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -115,13 +149,21 @@ export default function App() {
   };
 
   const connectWS = useCallback(() => {
+    if (unmountedRef.current) return;
     const ws = new WebSocket(WS_URL);
     wsRef.current = ws;
 
-    ws.onopen = () => setConnected(true);
+    ws.onopen = () => {
+      wsAttemptRef.current = 0;
+      setConnected(true);
+    };
     ws.onclose = () => {
       setConnected(false);
-      setTimeout(connectWS, 2000);
+      if (unmountedRef.current) return;
+      const baseDelay = Math.min(30000, 1000 * 2 ** wsAttemptRef.current);
+      const jitter = Math.floor(Math.random() * 500);
+      wsAttemptRef.current += 1;
+      wsRetryTimerRef.current = setTimeout(connectWS, baseDelay + jitter);
     };
     ws.onmessage = (e) => {
       const msg = JSON.parse(e.data);
@@ -147,9 +189,12 @@ export default function App() {
   const sendText = async () => {
     if (!textInput.trim()) return;
     try {
-      const res = await fetch(`${API}/send-text`, {
+      const res = await fetchWithTimeout(`${API}/send-text`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": createClientId(),
+        },
         body: JSON.stringify({ text: textInput }),
       });
       if (!res.ok) throw new Error();
@@ -160,12 +205,18 @@ export default function App() {
   };
 
   useEffect(() => {
+    unmountedRef.current = false;
     connectWS();
-    fetch(`${API}/files`)
-      .then((response) => response.json())
-      .then((initialFiles) => setFiles(initialFiles))
+    fetchFilesWithRetry()
+      .then((initialFiles) => {
+        if (!unmountedRef.current) setFiles(initialFiles);
+      })
       .catch(() => {});
-    return () => wsRef.current?.close();
+    return () => {
+      unmountedRef.current = true;
+      if (wsRetryTimerRef.current) clearTimeout(wsRetryTimerRef.current);
+      wsRef.current?.close();
+    };
   }, [connectWS]);
 
   useEffect(() => {
@@ -184,9 +235,12 @@ export default function App() {
   const sendChat = async () => {
     if (!chatInput.trim()) return;
     try {
-      const res = await fetch(`${API}/chat/send`, {
+      const res = await fetchWithTimeout(`${API}/chat/send`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": createClientId(),
+        },
         body: JSON.stringify({ text: chatInput, client_id: clientId.current }),
       });
       if (!res.ok) throw new Error();
@@ -281,6 +335,7 @@ export default function App() {
     };
 
     xhr.open("POST", `${API}/upload`);
+    xhr.setRequestHeader("Idempotency-Key", createClientId());
     xhr.send(form);
   };
 
