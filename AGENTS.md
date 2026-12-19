@@ -21,3 +21,4 @@ Before committing or opening a pull request, run and verify all of the following
 
 ## Git & PR Hygiene
 - Always check `gh pr view <num> --json state` and `git fetch origin` before pushing follow-up commits to an existing branch; never push to an already-merged PR branch.
+- **One issue per PR (AI Agent Rule):** Every issue must have its own dedicated branch and pull request tagged/linked to that issue (e.g., `Closes #<num>` or `Fixes #<num>`). Do not bundle multiple issues into a single all-in-one PR.
