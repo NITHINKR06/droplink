@@ -351,6 +351,16 @@ class DropLinkBackendTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 200)
             self.assertIn("text/html", headers.get("content-type", ""))
 
+    async def test_malformed_json_returns_400_on_text_and_chat(self):
+        headers = [(b"content-type", b"application/json")]
+        for endpoint in ("/send-text", "/chat/send"):
+            for payload in (b"{bad-json", b"[]", b'{"text": 123}'):
+                status, _, body = await asgi_request(
+                    "POST", endpoint, body=payload, headers=headers
+                )
+                self.assertEqual(status, 400, f"Expected 400 for {endpoint} with {payload!r}")
+                self.assertIn("error", json.loads(body))
+
 
 if __name__ == "__main__":
     unittest.main()
