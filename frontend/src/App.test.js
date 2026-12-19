@@ -317,6 +317,7 @@ describe("DropLink App", () => {
     }
   });
 
+<<<<<<< HEAD
   test("clears file input value after selection so same file can be re-selected", async () => {
     const origXhr = global.XMLHttpRequest;
     const instances = [];
@@ -403,6 +404,53 @@ describe("DropLink App", () => {
       expect(container.querySelector(".toast")).toBeNull();
     } finally {
       jest.useRealTimers();
+    }
+  });
+
+  test("falls back to execCommand copy when navigator.clipboard is undefined", async () => {
+    const origClipboard = navigator.clipboard;
+    const origExecCommand = document.execCommand;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: undefined,
+    });
+    document.execCommand = jest.fn(() => true);
+
+    try {
+      const ws = await renderApp();
+      await act(async () => {
+        ws.emitMessage({
+          type: "text_message",
+          data: { id: "t1", text: "lan-secret", sent_at: 1700000000 },
+        });
+      });
+
+      const headerCopyBtn = container.querySelector("header .btn-outline");
+      await act(async () => {
+        headerCopyBtn.click();
+      });
+      expect(document.execCommand).toHaveBeenCalledWith("copy");
+      expect(container.querySelector(".toast").textContent).toBe("Link copied!");
+
+      const textCopyBtn = Array.from(container.querySelectorAll(".text-share-section button"))
+        .find((b) => b.textContent.trim() === "Copy");
+      await act(async () => {
+        textCopyBtn.click();
+      });
+      expect(document.execCommand).toHaveBeenCalledTimes(2);
+      expect(container.querySelector(".toast").textContent).toBe("Copied!");
+
+      document.execCommand = jest.fn(() => false);
+      await act(async () => {
+        headerCopyBtn.click();
+      });
+      expect(container.querySelector(".toast.error").textContent).toBe("Failed to copy");
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: origClipboard,
+      });
+      document.execCommand = origExecCommand;
     }
   });
 });
