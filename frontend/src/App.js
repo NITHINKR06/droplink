@@ -135,6 +135,7 @@ export default function App() {
   const wsRef = useRef(null);
   const wsAttemptRef = useRef(0);
   const wsRetryTimerRef = useRef(null);
+  const toastTimerRef = useRef(null);
   const unmountedRef = useRef(false);
   const xhrRef = useRef(null);
   const dropRef = useRef(null);
@@ -144,8 +145,12 @@ export default function App() {
   const clientId = useRef(createClientId());
 
   const showToast = (msg, type = "success") => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setToast({ msg, type });
-    setTimeout(() => setToast(null), 3000);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 3000);
   };
 
   const connectWS = useCallback(() => {
@@ -215,6 +220,7 @@ export default function App() {
     return () => {
       unmountedRef.current = true;
       if (wsRetryTimerRef.current) clearTimeout(wsRetryTimerRef.current);
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       wsRef.current?.close();
     };
   }, [connectWS]);
@@ -485,7 +491,10 @@ export default function App() {
                   type="file"
                   multiple
                   style={{ display: "none" }}
-                  onChange={(e) => uploadFiles(e.target.files)}
+                  onChange={(e) => {
+                    uploadFiles(e.target.files);
+                    e.target.value = "";
+                  }}
                 />
                 <div className="drop-circle"><ArrowTrayIcon /></div>
                 <p className="drop-title drop-title-desktop">Drop files here</p>

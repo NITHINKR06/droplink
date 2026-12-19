@@ -342,8 +342,14 @@ async def list_files():
 
 @app.post("/send-text")
 async def send_text(request: Request):
-    body = await request.json()
-    text = body.get("text", "").strip()
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "Invalid JSON"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400, content={"error": "Invalid JSON"})
+    raw_text = body.get("text", "")
+    text = raw_text.strip() if isinstance(raw_text, str) else ""
     if not text:
         return JSONResponse(status_code=400, content={"error": "Empty text"})
 
@@ -362,9 +368,16 @@ async def send_text(request: Request):
 
 @app.post("/chat/send")
 async def send_chat(request: Request):
-    body = await request.json()
-    text = body.get("text", "").strip()
-    client_id = body.get("client_id", "")
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "Invalid JSON"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400, content={"error": "Invalid JSON"})
+    raw_text = body.get("text", "")
+    text = raw_text.strip() if isinstance(raw_text, str) else ""
+    raw_client_id = body.get("client_id", "")
+    client_id = raw_client_id if isinstance(raw_client_id, str) else ""
     if not text:
         return JSONResponse(status_code=400, content={"error": "Empty text"})
 

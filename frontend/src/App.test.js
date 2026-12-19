@@ -316,4 +316,93 @@ describe("DropLink App", () => {
       jest.useRealTimers();
     }
   });
+
+  test("clears file input value after selection so same file can be re-selected", async () => {
+    const origXhr = global.XMLHttpRequest;
+    const instances = [];
+    global.XMLHttpRequest = class {
+      constructor() {
+        this.upload = {};
+        this.status = 200;
+        this.responseText = "{}";
+        instances.push(this);
+      }
+      open() {}
+      setRequestHeader() {}
+      send() {}
+    };
+
+    try {
+      await renderApp();
+      const input = container.querySelector('input[type="file"]');
+      let currentValue = "C:\\fakepath\\same.txt";
+      Object.defineProperty(input, "value", {
+        configurable: true,
+        get: () => currentValue,
+        set: (v) => {
+          currentValue = v;
+        },
+      });
+      Object.defineProperty(input, "files", {
+        configurable: true,
+        value: [new File(["hello"], "same.txt", { type: "text/plain" })],
+      });
+
+      await act(async () => {
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+
+      expect(instances.length).toBe(1);
+      expect(currentValue).toBe("");
+    } finally {
+      global.XMLHttpRequest = origXhr;
+    }
+  });
+
+  test("overlapping showToast calls reset the dismiss timer", async () => {
+    jest.useFakeTimers();
+    try {
+      await renderApp();
+      const copyBtn = container.querySelector("header .btn-outline");
+      const sendBtn = container.querySelector(".send-text-btn");
+      const textarea = container.querySelector("textarea.text-input");
+
+      await act(async () => {
+        copyBtn.click();
+      });
+      expect(container.querySelector(".toast").textContent).toBe("Link copied!");
+
+      await act(async () => {
+        jest.advanceTimersByTime(2000);
+      });
+
+      global.fetch = jest.fn(() => Promise.resolve({ ok: false }));
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(
+          window.HTMLTextAreaElement.prototype,
+          "value"
+        ).set;
+        setter.call(textarea, "fail");
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => {
+        sendBtn.click();
+      });
+      expect(container.querySelector(".toast.error").textContent).toBe("Failed to send text");
+
+      // At t=3000ms (1000ms after second toast), second toast must still be visible
+      await act(async () => {
+        jest.advanceTimersByTime(1500);
+      });
+      expect(container.querySelector(".toast.error")).not.toBeNull();
+
+      // At t=5000ms (3000ms after second toast), second toast should dismiss
+      await act(async () => {
+        jest.advanceTimersByTime(1600);
+      });
+      expect(container.querySelector(".toast")).toBeNull();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
