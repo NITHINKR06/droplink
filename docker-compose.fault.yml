@@ -11,15 +11,15 @@ services:
       sh -c "pip install --no-cache-dir -r requirements.txt &&
              uvicorn main:app --host 0.0.0.0 --port 8000"
     ports:
-      - "8000:8000"
+      - "${DROPLINK_FAULT_PORT:-8002}:8000"
 
   toxiproxy:
     image: ghcr.io/shopify/toxiproxy:2.9.0
     depends_on:
       - droplink
     ports:
-      - "8474:8474"   # Toxiproxy admin API
-      - "8001:8001"   # Proxied DropLink port (inject latency/bandwidth/resets here)
+      - "${TOXIPROXY_API_PORT:-8474}:8474"   # Toxiproxy admin API
+      - "${TOXIPROXY_PORT:-8001}:8001"       # Proxied DropLink port (inject latency/bandwidth/resets here)
 
 # Example fault injection once containers are up:
 #   curl -s -X POST http://localhost:8474/proxies \
