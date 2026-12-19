@@ -1,7 +1,7 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "react-dom/test-utils";
-import App from "./App";
+import App, { collectDroppedFiles } from "./App";
 
 class MockWebSocket {
   static instances = [];
@@ -317,7 +317,6 @@ describe("DropLink App", () => {
     }
   });
 
-<<<<<<< HEAD
   test("clears file input value after selection so same file can be re-selected", async () => {
     const origXhr = global.XMLHttpRequest;
     const instances = [];
@@ -355,6 +354,137 @@ describe("DropLink App", () => {
 
       expect(instances.length).toBe(1);
       expect(currentValue).toBe("");
+    } finally {
+      global.XMLHttpRequest = origXhr;
+    }
+  });
+
+  test("collectDroppedFiles recursively traverses dropped folders and multi-batch entries", async () => {
+    const fileA = new File(["a"], "a.txt", { type: "text/plain" });
+    const fileB = new File(["b"], "b.txt", { type: "text/plain" });
+    const fileC = new File(["c"], "c.txt", { type: "text/plain" });
+
+    const makeFileEntry = (file) => ({
+      isFile: true,
+      isDirectory: false,
+      file: (cb) => cb(file),
+    });
+
+    const subDirEntry = {
+      isFile: false,
+      isDirectory: true,
+      createReader: () => {
+        let called = false;
+        return {
+          readEntries: (cb) => {
+            if (!called) {
+              called = true;
+              cb([makeFileEntry(fileB)]);
+            } else {
+              cb([]);
+            }
+          },
+        };
+      },
+    };
+
+    const rootDirEntry = {
+      isFile: false,
+      isDirectory: true,
+      createReader: () => {
+        let batch = 0;
+        return {
+          readEntries: (cb) => {
+            if (batch === 0) {
+              batch += 1;
+              cb([makeFileEntry(fileA)]);
+            } else if (batch === 1) {
+              batch += 1;
+              cb([subDirEntry]);
+            } else {
+              cb([]);
+            }
+          },
+        };
+      },
+    };
+
+    const files = await collectDroppedFiles({
+      items: [
+        { webkitGetAsEntry: () => rootDirEntry },
+        { webkitGetAsEntry: () => makeFileEntry(fileC) },
+      ],
+      files: [],
+    });
+
+    expect(files.map((f) => f.name)).toEqual(["a.txt", "b.txt", "c.txt"]);
+
+    const fallback = await collectDroppedFiles({
+      items: [],
+      files: [fileC],
+    });
+    expect(fallback).toEqual([fileC]);
+  });
+
+  test("dropping a folder onto dropzone uploads all nested files", async () => {
+    const origXhr = global.XMLHttpRequest;
+    const sentForms = [];
+    global.XMLHttpRequest = class {
+      constructor() {
+        this.upload = {};
+        this.status = 200;
+        this.responseText = "{}";
+      }
+      open() {}
+      setRequestHeader() {}
+      send(form) {
+        sentForms.push(form);
+      }
+    };
+
+    try {
+      await renderApp();
+      const dropzone = container.querySelector(".dropzone");
+      const nestedFile = new File(["nested"], "nested.txt", { type: "text/plain" });
+      const dirEntry = {
+        isFile: false,
+        isDirectory: true,
+        createReader: () => {
+          let done = false;
+          return {
+            readEntries: (cb) => {
+              if (!done) {
+                done = true;
+                cb([
+                  {
+                    isFile: true,
+                    isDirectory: false,
+                    file: (ok) => ok(nestedFile),
+                  },
+                ]);
+              } else {
+                cb([]);
+              }
+            },
+          };
+        },
+      };
+
+      const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEvent, "dataTransfer", {
+        value: {
+          items: [{ webkitGetAsEntry: () => dirEntry }],
+          files: [],
+        },
+      });
+
+      await act(async () => {
+        dropzone.dispatchEvent(dropEvent);
+        await Promise.resolve();
+      });
+
+      expect(sentForms.length).toBe(1);
+      expect(sentForms[0].getAll("files").map((f) => f.name)).toEqual(["nested.txt"]);
     } finally {
       global.XMLHttpRequest = origXhr;
     }
