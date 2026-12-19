@@ -367,9 +367,39 @@ export default function App() {
 
   const shareHost = window.location.host || "droplink.app";
 
+  const copyText = async (value, successMsg = "Copied!") => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+        showToast(successMsg);
+        return;
+      }
+    } catch {
+      // Fall through to execCommand fallback
+    }
+
+    const textarea = document.createElement("textarea");
+    textarea.value = value;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.top = "-9999px";
+    textarea.style.left = "-9999px";
+    document.body.appendChild(textarea);
+    try {
+      textarea.focus();
+      textarea.select();
+      const ok = typeof document.execCommand === "function" && document.execCommand("copy");
+      if (!ok) throw new Error("Copy command failed");
+      showToast(successMsg);
+    } catch {
+      showToast("Failed to copy", "error");
+    } finally {
+      document.body.removeChild(textarea);
+    }
+  };
+
   const copyLink = () => {
-    navigator.clipboard.writeText(window.location.origin + "/");
-    showToast("Link copied!");
+    copyText(window.location.origin + "/", "Link copied!");
   };
 
   const onDrop = (e) => {
@@ -616,7 +646,7 @@ export default function App() {
                       </div>
                       <button
                         className="btn-outline"
-                        onClick={() => { navigator.clipboard.writeText(t.text); showToast("Copied!"); }}
+                        onClick={() => copyText(t.text, "Copied!")}
                       >
                         Copy
                       </button>
