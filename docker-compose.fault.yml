@@ -1,0 +1,28 @@
+services:
+  droplink:
+    image: python:3.12-slim
+    working_dir: /app
+    volumes:
+      - ./backend:/app
+    environment:
+      UPLOAD_DIR: /tmp/droplink-uploads
+      MIN_FREE_MB: "10"
+    command: >
+      sh -c "pip install --no-cache-dir -r requirements.txt &&
+             uvicorn main:app --host 0.0.0.0 --port 8000"
+    ports:
+      - "8000:8000"
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    depends_on:
+      - droplink
+    ports:
+      - "8474:8474"   # Toxiproxy admin API
+      - "8001:8001"   # Proxied DropLink port (inject latency/bandwidth/resets here)
+
+# Example fault injection once containers are up:
+#   curl -s -X POST http://localhost:8474/proxies \
+#     -d '{"name":"droplink","listen":"0.0.0.0:8001","upstream":"droplink:8000"}'
+#   curl -s -X POST http://localhost:8474/proxies/droplink/toxics \
+#     -d '{"name":"slow_wifi","type":"latency","attributes":{"latency":400,"jitter":150}}'
