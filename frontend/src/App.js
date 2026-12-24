@@ -41,12 +41,12 @@ function readStoredRoomSession() {
     const raw = window.sessionStorage?.getItem(ROOM_SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (!parsed || !parsed.room_id || !parsed.token || !parsed.expires_at) return null;
+    if (!parsed || !parsed.room_id || !parsed.expires_at) return null;
     if (parsed.expires_at * 1000 <= Date.now()) {
       window.sessionStorage.removeItem(ROOM_SESSION_KEY);
       return null;
     }
-    return parsed;
+    return { room_id: parsed.room_id, expires_at: parsed.expires_at };
   } catch {
     return null;
   }
@@ -57,7 +57,10 @@ function saveStoredRoomSession(session) {
     if (!session) {
       window.sessionStorage?.removeItem(ROOM_SESSION_KEY);
     } else {
-      window.sessionStorage?.setItem(ROOM_SESSION_KEY, JSON.stringify(session));
+      window.sessionStorage?.setItem(
+        ROOM_SESSION_KEY,
+        JSON.stringify({ room_id: session.room_id, expires_at: session.expires_at })
+      );
     }
   } catch {
     // Ignore storage errors
@@ -351,7 +354,7 @@ export default function App() {
     const storedRoom = readStoredRoomSession();
     if (storedRoom) {
       fetchWithTimeout(`${API}/rooms/${encodeURIComponent(storedRoom.room_id)}/files`, {
-        headers: { "X-Room-Token": storedRoom.token },
+        credentials: "same-origin",
       })
         .then(async (res) => {
           if (!res.ok) throw new Error("Session invalid");
@@ -359,7 +362,6 @@ export default function App() {
           if (unmountedRef.current) return;
           const restored = {
             room_id: data.room_id || storedRoom.room_id,
-            token: storedRoom.token,
             expires_at: data.expires_at || storedRoom.expires_at,
           };
           saveStoredRoomSession(restored);
@@ -492,6 +494,7 @@ export default function App() {
     try {
       const res = await fetchWithTimeout(`${API}/rooms`, {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           expires_at: new Date(parsedTime).toISOString(),
@@ -539,6 +542,7 @@ export default function App() {
 
       const res = await fetchWithTimeout(`${API}/rooms/open`, {
         method: "POST",
+        credentials: "same-origin",
         headers,
         body: JSON.stringify({ code }),
       });
@@ -561,7 +565,8 @@ export default function App() {
       setOpenRoomCodeInput("");
 
       const filesRes = await fetchWithTimeout(`${API}/rooms/${encodeURIComponent(data.room_id)}/files`, {
-        headers: { "X-Room-Token": data.token },
+        credentials: "same-origin",
+        headers: data.token ? { "X-Room-Token": data.token } : {},
       });
       if (filesRes.ok) {
         const filesData = await filesRes.json();
@@ -593,7 +598,8 @@ export default function App() {
       try {
         await fetchWithTimeout(`${API}/rooms/${encodeURIComponent(current.room_id)}/close`, {
           method: "POST",
-          headers: { "X-Room-Token": current.token },
+          credentials: "same-origin",
+          headers: current.token ? { "X-Room-Token": current.token } : {},
         });
       } catch {
         // Ignore close errors
@@ -607,7 +613,8 @@ export default function App() {
     try {
       const res = await fetch(`${API}/rooms/${encodeURIComponent(current.room_id)}/files/${encodeURIComponent(filename)}`, {
         method: "DELETE",
-        headers: { "X-Room-Token": current.token },
+        credentials: "same-origin",
+        headers: current.token ? { "X-Room-Token": current.token } : {},
       });
       if (res.status === 401 || res.status === 404) {
         clearStaleRoomSession();
@@ -628,7 +635,8 @@ export default function App() {
     try {
       const res = await fetch(`${API}/rooms/${encodeURIComponent(current.room_id)}/files`, {
         method: "DELETE",
-        headers: { "X-Room-Token": current.token },
+        credentials: "same-origin",
+        headers: current.token ? { "X-Room-Token": current.token } : {},
       });
       if (res.status === 401 || res.status === 404) {
         clearStaleRoomSession();
@@ -703,7 +711,8 @@ export default function App() {
         showToast(`${items.length} file(s) sent!`);
         if (targetRoom) {
           fetch(`${API}/rooms/${encodeURIComponent(targetRoom.room_id)}/files`, {
-            headers: { "X-Room-Token": targetRoom.token },
+            credentials: "same-origin",
+            headers: targetRoom.token ? { "X-Room-Token": targetRoom.token } : {},
           })
             .then((response) => (response.ok ? response.json() : null))
             .then((data) => {
@@ -745,7 +754,10 @@ export default function App() {
 
     if (targetRoom) {
       xhr.open("POST", `${API}/rooms/${encodeURIComponent(targetRoom.room_id)}/upload`);
-      xhr.setRequestHeader("X-Room-Token", targetRoom.token);
+      xhr.withCredentials = true;
+      if (targetRoom.token) {
+        xhr.setRequestHeader("X-Room-Token", targetRoom.token);
+      }
     } else {
       xhr.open("POST", `${API}/upload`);
     }
