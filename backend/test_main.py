@@ -616,6 +616,39 @@ class DropLinkBackendTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(status, 400)
 
+    async def test_room_open_ignores_unauthenticated_room_session_header(self):
+        headers = [(b"content-type", b"application/json")]
+        status, _, body = await asgi_request(
+            "POST",
+            "/rooms",
+            body=json.dumps({"expiry_days": 2, "acknowledge_risk": True}).encode("utf-8"),
+            headers=headers,
+        )
+        self.assertEqual(status, 201)
+        created = json.loads(body)
+        room_id = created["room_id"]
+        token = created["token"]
+
+        # Simulate a different caller who does not own the room in _client_rooms
+        main._client_rooms.clear()
+
+        for _ in range(4):
+            s_try, _, _ = await asgi_request(
+                "POST",
+                "/rooms/open",
+                body=json.dumps({"code": "WRONG1"}).encode("utf-8"),
+                headers=headers + [(b"x-room-session", room_id.encode("utf-8"))],
+            )
+        self.assertEqual(s_try, 403)
+
+        # Victim's room must still exist and remain accessible with its valid token
+        s_files, _, _ = await asgi_request(
+            "GET",
+            f"/rooms/{room_id}/files",
+            headers=[(b"x-room-token", token.encode("utf-8"))],
+        )
+        self.assertEqual(s_files, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

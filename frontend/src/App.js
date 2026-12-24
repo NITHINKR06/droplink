@@ -535,7 +535,6 @@ export default function App() {
       const headers = { "Content-Type": "application/json" };
       const existing = activeRoomRef.current || readStoredRoomSession();
       if (existing?.token) headers["X-Room-Token"] = existing.token;
-      if (existing?.room_id) headers["X-Room-Session"] = existing.room_id;
 
       const res = await fetchWithTimeout(`${API}/rooms/open`, {
         method: "POST",

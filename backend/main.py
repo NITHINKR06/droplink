@@ -813,9 +813,6 @@ async def open_room_by_code(request: Request):
                 bound_rid = _room_tokens[session_token].get("room_id")
                 if bound_rid:
                     wipe_room(bound_rid)
-            session_rid = (request.headers.get("x-room-session") or "").strip()
-            if session_rid and ROOM_ID_RE.match(session_rid):
-                wipe_room(session_rid)
             for bound_rid in list(_client_rooms.pop(client_ip, set())):
                 wipe_room(bound_rid)
             return JSONResponse(
