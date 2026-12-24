@@ -90,11 +90,19 @@ class DropLinkBackendTests(unittest.IsolatedAsyncioTestCase):
         main.connected_clients.clear()
         main._idempotency_store.clear()
         main._idempotency_locks.clear()
+        main._room_tokens.clear()
+        main._room_locks.clear()
+        main._room_open_attempts.clear()
+        main._client_rooms.clear()
 
     def tearDown(self):
         main.UPLOAD_DIR = self.orig_upload_dir
         main.MAX_FILE_MB = self.orig_max_mb
         main.connected_clients.clear()
+        main._room_tokens.clear()
+        main._room_locks.clear()
+        main._room_open_attempts.clear()
+        main._client_rooms.clear()
         self.tmp_dir.cleanup()
 
     def test_safe_path_blocks_traversal(self):
@@ -360,6 +368,253 @@ class DropLinkBackendTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(status, 400, f"Expected 400 for {endpoint} with {payload!r}")
                 self.assertIn("error", json.loads(body))
+
+    async def test_room_create_validation_and_code_format(self):
+        headers = [(b"content-type", b"application/json")]
+
+        # Risk acknowledgment required
+        status, _, _ = await asgi_request(
+            "POST",
+            "/rooms",
+            body=json.dumps({"expiry_days": 2}).encode("utf-8"),
+            headers=headers,
+        )
+        self.assertEqual(status, 400)
+
+        # Expiry <= 24h or > 7d rejected
+        for bad_days in (-1, 0.5, 1.0, 8.0):
+            status, _, _ = await asgi_request(
+                "POST",
+                "/rooms",
+                body=json.dumps({"expiry_days": bad_days, "acknowledge_risk": True}).encode("utf-8"),
+                headers=headers,
+            )
+            self.assertEqual(status, 400, f"Expected 400 for expiry_days={bad_days}")
+
+        # Valid create auto-generates room_id and 6-char mixed code
+        status, _, body = await asgi_request(
+            "POST",
+            "/rooms",
+            body=json.dumps({"expiry_days": 3, "acknowledge_risk": True}).encode("utf-8"),
+            headers=headers,
+        )
+        self.assertEqual(status, 201)
+        data = json.loads(body)
+        room_id = data["room_id"]
+        self.assertTrue(room_id.startswith("room-"))
+        code = data["code"]
+        self.assertEqual(len(code), 6)
+        self.assertEqual(sum(1 for c in code if c.isalpha()), 4)
+        self.assertEqual(sum(1 for c in code if c.isdigit()), 2)
+
+        # Plaintext code is NOT stored in .meta.json
+        meta_text = (self.upload_path / ".rooms" / room_id / ".meta.json").read_text(encoding="utf-8")
+        self.assertNotIn(code, meta_text)
+        self.assertIn("code_hash", meta_text)
+
+        # Opening room by 6-char code only works
+        status, _, open_body = await asgi_request(
+            "POST",
+            "/rooms/open",
+            body=json.dumps({"code": code.lower()}).encode("utf-8"),
+            headers=headers,
+        )
+        self.assertEqual(status, 200)
+        opened = json.loads(open_body)
+        self.assertEqual(opened["room_id"], room_id)
+        self.assertTrue(opened["token"])
+
+    async def test_room_isolation_upload_download_zip_delete_and_metrics(self):
+        headers = [(b"content-type", b"application/json")]
+        status, _, body = await asgi_request(
+            "POST",
+            "/rooms",
+            body=json.dumps({"expiry_days": 2, "acknowledge_risk": True}).encode("utf-8"),
+            headers=headers,
+        )
+        self.assertEqual(status, 201)
+        created = json.loads(body)
+        room_id = created["room_id"]
+        token = created["token"]
+        auth_headers = [(b"x-room-token", token.encode("utf-8"))]
+
+        # Upload 2 files to room
+        mp_headers, mp_body = build_multipart([
+            ("secret1.txt", b"top-secret-1", "text/plain"),
+            ("secret2.txt", b"top-secret-2", "text/plain"),
+        ])
+        status, _, up_body = await asgi_request(
+            "POST",
+            f"/rooms/{room_id}/upload",
+            body=mp_body,
+            headers=mp_headers + auth_headers,
+        )
+        self.assertEqual(status, 200)
+        uploaded = json.loads(up_body)["uploaded"]
+        self.assertEqual(len(uploaded), 2)
+
+        # Public /files must remain empty
+        status, _, pub_body = await asgi_request("GET", "/files")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(pub_body), [])
+
+        # Public DELETE /files must NOT touch room files
+        status, _, _ = await asgi_request("DELETE", "/files")
+        self.assertEqual(status, 200)
+
+        # Room listing still has both files
+        status, _, r_body = await asgi_request("GET", f"/rooms/{room_id}/files", headers=auth_headers)
+        self.assertEqual(status, 200)
+        r_files = json.loads(r_body)["files"]
+        self.assertEqual(len(r_files), 2)
+
+        # Download single file & ZIP
+        fname = r_files[0]["filename"]
+        batch = r_files[0]["batch"]
+        status, _, dl_bytes = await asgi_request("GET", f"/rooms/{room_id}/download/{fname}", headers=auth_headers)
+        self.assertEqual(status, 200)
+        self.assertIn(dl_bytes, (b"top-secret-1", b"top-secret-2"))
+
+        status, _, zip_bytes = await asgi_request("GET", f"/rooms/{room_id}/download-zip/{batch}", headers=auth_headers)
+        self.assertEqual(status, 200)
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            self.assertEqual(sorted(zf.namelist()), ["secret1.txt", "secret2.txt"])
+
+        # Metrics must collapse /rooms/{room_id}/... and never leak room_id
+        status, _, metrics_body = await asgi_request("GET", "/metrics")
+        self.assertEqual(status, 200)
+        metrics_text = metrics_body.decode("utf-8")
+        self.assertNotIn(room_id, metrics_text)
+        self.assertIn("/rooms/{room_id}/upload", metrics_text)
+
+        # Delete one file, then clear room
+        status, _, _ = await asgi_request("DELETE", f"/rooms/{room_id}/files/{fname}", headers=auth_headers)
+        self.assertEqual(status, 200)
+        status, _, _ = await asgi_request("DELETE", f"/rooms/{room_id}/files", headers=auth_headers)
+        self.assertEqual(status, 200)
+        status, _, r_body = await asgi_request("GET", f"/rooms/{room_id}/files", headers=auth_headers)
+        self.assertEqual(json.loads(r_body)["files"], [])
+
+    async def test_room_brute_force_wipe_on_fourth_wrong_attempt(self):
+        headers = [(b"content-type", b"application/json")]
+        status, _, body = await asgi_request(
+            "POST",
+            "/rooms",
+            body=json.dumps({"expiry_days": 2, "acknowledge_risk": True}).encode("utf-8"),
+            headers=headers,
+        )
+        self.assertEqual(status, 201)
+        created = json.loads(body)
+        room_id = created["room_id"]
+        token = created["token"]
+        wrong_code = "000000" if created["code"] != "000000" else "111111"
+
+        # Upload a file so we verify files are wiped too
+        mp_headers, mp_body = build_multipart([("data.txt", b"wipe-me", "text/plain")])
+        status, _, _ = await asgi_request(
+            "POST",
+            f"/rooms/{room_id}/upload",
+            body=mp_body,
+            headers=mp_headers + [(b"x-room-token", token.encode("utf-8"))],
+        )
+        self.assertEqual(status, 200)
+
+        for expected_remaining in (3, 2, 1):
+            status, _, err_body = await asgi_request(
+                "POST",
+                "/rooms/open",
+                body=json.dumps({"code": wrong_code}).encode("utf-8"),
+                headers=headers,
+            )
+            self.assertEqual(status, 401)
+            payload = json.loads(err_body)
+            self.assertFalse(payload["wiped"])
+            self.assertEqual(payload["attempts_remaining"], expected_remaining)
+
+        # 4th wrong attempt wipes session-bound room, invalidates active token, and locks out client
+        status, _, wipe_body = await asgi_request(
+            "POST",
+            "/rooms/open",
+            body=json.dumps({"code": wrong_code}).encode("utf-8"),
+            headers=headers + [(b"x-room-token", token.encode("utf-8"))],
+        )
+        self.assertEqual(status, 403)
+        wipe_payload = json.loads(wipe_body)
+        self.assertTrue(wipe_payload["wiped"])
+        self.assertTrue(wipe_payload["locked"])
+        self.assertFalse((self.upload_path / ".rooms" / room_id).exists())
+
+        # Further attempts from locked-out client remain blocked even with the old code
+        status, _, locked_body = await asgi_request(
+            "POST",
+            "/rooms/open",
+            body=json.dumps({"code": created["code"]}).encode("utf-8"),
+            headers=headers,
+        )
+        self.assertEqual(status, 403)
+        self.assertTrue(json.loads(locked_body)["locked"])
+
+        status, _, _ = await asgi_request(
+            "GET",
+            f"/rooms/{room_id}/files",
+            headers=[(b"x-room-token", token.encode("utf-8"))],
+        )
+        self.assertIn(status, (401, 404))
+
+    async def test_room_open_rejects_empty_code_without_counting_attempt(self):
+        headers = [(b"content-type", b"application/json")]
+        for _ in range(5):
+            status, _, _ = await asgi_request(
+                "POST",
+                "/rooms/open",
+                body=json.dumps({"code": "   "}).encode("utf-8"),
+                headers=headers,
+            )
+            self.assertEqual(status, 400)
+
+    async def test_room_expiry_enforcement_on_access_and_cleanup(self):
+        headers = [(b"content-type", b"application/json")]
+        status, _, body = await asgi_request(
+            "POST",
+            "/rooms",
+            body=json.dumps({"expiry_days": 2, "acknowledge_risk": True}).encode("utf-8"),
+            headers=headers,
+        )
+        self.assertEqual(status, 201)
+        created = json.loads(body)
+        room_id = created["room_id"]
+
+        meta_path = self.upload_path / ".rooms" / room_id / ".meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["expires_at"] = 1.0  # far in the past
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+        main.cleanup_expired_rooms()
+        self.assertFalse((self.upload_path / ".rooms" / room_id).exists())
+
+        status, _, _ = await asgi_request(
+            "POST",
+            "/rooms/open",
+            body=json.dumps({"code": created["code"]}).encode("utf-8"),
+            headers=headers,
+        )
+        self.assertEqual(status, 401)
+
+    async def test_room_create_rejects_nan_infinity_and_bool_expiry(self):
+        headers = [(b"content-type", b"application/json")]
+        for payload in (
+            {"acknowledge_risk": True, "expiry_days": "NaN"},
+            {"acknowledge_risk": True, "expiry_days": "inf"},
+            {"acknowledge_risk": True, "expiry_days": True},
+            {"acknowledge_risk": True, "expires_at": True},
+        ):
+            status, _, _ = await asgi_request(
+                "POST",
+                "/rooms",
+                body=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+            )
+            self.assertEqual(status, 400)
 
 
 if __name__ == "__main__":

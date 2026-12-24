@@ -3,6 +3,66 @@ import "./App.css";
 
 const API = "";
 const WS_URL = `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`;
+const ROOM_SESSION_KEY = "droplink_active_room";
+const ROOM_DAY_PRESETS = [2, 3, 5, 7];
+
+function toLocalDateTimeInput(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function getRoomExpiryBounds() {
+  const now = Date.now();
+  const minRoundedMs = Math.ceil((now + 24 * 3600 * 1000 + 60 * 1000) / 60000) * 60000;
+  const minDate = new Date(minRoundedMs);
+  const maxDate = new Date(now + 7 * 24 * 3600 * 1000);
+  return {
+    min: toLocalDateTimeInput(minDate),
+    max: toLocalDateTimeInput(maxDate),
+    minMs: now + 24 * 3600 * 1000,
+    maxMs: now + 7 * 24 * 3600 * 1000,
+  };
+}
+
+function defaultExpiryForDays(days) {
+  return toLocalDateTimeInput(new Date(Date.now() + days * 24 * 3600 * 1000));
+}
+
+function isDevToolsSizeOpen() {
+  if (typeof window === "undefined") return false;
+  if (!window.outerWidth || !window.outerHeight) return false;
+  const widthDelta = Math.abs(window.outerWidth - window.innerWidth);
+  const heightDelta = Math.abs(window.outerHeight - window.innerHeight);
+  return widthDelta > 160 || heightDelta > 220;
+}
+
+function readStoredRoomSession() {
+  try {
+    const raw = window.sessionStorage?.getItem(ROOM_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.room_id || !parsed.token || !parsed.expires_at) return null;
+    if (parsed.expires_at * 1000 <= Date.now()) {
+      window.sessionStorage.removeItem(ROOM_SESSION_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredRoomSession(session) {
+  try {
+    if (!session) {
+      window.sessionStorage?.removeItem(ROOM_SESSION_KEY);
+    } else {
+      window.sessionStorage?.setItem(ROOM_SESSION_KEY, JSON.stringify(session));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function formatSize(bytes) {
   if (bytes < 1024) return `${bytes} B`;
@@ -183,6 +243,25 @@ export default function App() {
   const [chatMessages, setChatMessages] = useState([]);
   const [chatInput, setChatInput] = useState("");
   const [unreadCount, setUnreadCount] = useState(0);
+
+  // Private Room state
+  const [roomPanelOpen, setRoomPanelOpen] = useState(false);
+  const [roomTab, setRoomTab] = useState("create");
+  const [expiryDaysPreset, setExpiryDaysPreset] = useState(2);
+  const [expiryDateTime, setExpiryDateTime] = useState(() => defaultExpiryForDays(2));
+  const [ackRisk, setAckRisk] = useState(false);
+  const [roomError, setRoomError] = useState("");
+  const [roomBusy, setRoomBusy] = useState(false);
+  const [createdCredentials, setCreatedCredentials] = useState(null);
+  const [openRoomCodeInput, setOpenRoomCodeInput] = useState("");
+  const [activeRoom, setActiveRoom] = useState(null);
+  const [roomFiles, setRoomFiles] = useState([]);
+  const [devtoolsBlocked, setDevtoolsBlocked] = useState(false);
+  const roomFileInputRef = useRef(null);
+  const activeRoomRef = useRef(null);
+  const devtoolsBlockedRef = useRef(false);
+  activeRoomRef.current = activeRoom;
+  devtoolsBlockedRef.current = devtoolsBlocked;
   const wsRef = useRef(null);
   const wsAttemptRef = useRef(0);
   const wsRetryTimerRef = useRef(null);
@@ -268,6 +347,31 @@ export default function App() {
         if (!unmountedRef.current) setFiles(initialFiles);
       })
       .catch(() => {});
+
+    const storedRoom = readStoredRoomSession();
+    if (storedRoom) {
+      fetchWithTimeout(`${API}/rooms/${encodeURIComponent(storedRoom.room_id)}/files`, {
+        headers: { "X-Room-Token": storedRoom.token },
+      })
+        .then(async (res) => {
+          if (!res.ok) throw new Error("Session invalid");
+          const data = await res.json();
+          if (unmountedRef.current) return;
+          const restored = {
+            room_id: data.room_id || storedRoom.room_id,
+            token: storedRoom.token,
+            expires_at: data.expires_at || storedRoom.expires_at,
+          };
+          saveStoredRoomSession(restored);
+          setActiveRoom(restored);
+          setRoomFiles(Array.isArray(data.files) ? data.files : []);
+          setRoomPanelOpen(true);
+        })
+        .catch(() => {
+          saveStoredRoomSession(null);
+        });
+    }
+
     return () => {
       unmountedRef.current = true;
       if (wsRetryTimerRef.current) clearTimeout(wsRetryTimerRef.current);
@@ -307,11 +411,244 @@ export default function App() {
     }
   };
 
+  const roomGuardActive = roomPanelOpen && (Boolean(activeRoom) || roomTab === "open");
+
+  useEffect(() => {
+    if (!roomGuardActive) {
+      setDevtoolsBlocked(false);
+      return undefined;
+    }
+
+    const checkSize = () => {
+      setDevtoolsBlocked(isDevToolsSizeOpen());
+    };
+    checkSize();
+
+    const onKeyDown = (e) => {
+      const key = (e.key || "").toUpperCase();
+      const ctrlOrMeta = e.ctrlKey || e.metaKey;
+      const isInspectShortcut =
+        key === "F12" ||
+        (ctrlOrMeta && e.shiftKey && ["I", "J", "C"].includes(key)) ||
+        (ctrlOrMeta && key === "U");
+      if (isInspectShortcut) {
+        e.preventDefault();
+        e.stopPropagation();
+        setDevtoolsBlocked(true);
+      }
+    };
+
+    const onContextMenu = (e) => {
+      e.preventDefault();
+    };
+
+    window.addEventListener("resize", checkSize);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("contextmenu", onContextMenu, true);
+    const interval = setInterval(checkSize, 1000);
+
+    return () => {
+      window.removeEventListener("resize", checkSize);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("contextmenu", onContextMenu, true);
+      clearInterval(interval);
+    };
+  }, [roomGuardActive]);
+
+  const toggleRoomPanel = () => {
+    setRoomError("");
+    setRoomPanelOpen((prev) => !prev);
+  };
+
+  const selectExpiryPreset = (days) => {
+    setExpiryDaysPreset(days);
+    setExpiryDateTime(defaultExpiryForDays(days));
+    setRoomError("");
+  };
+
+  const handleCreateRoom = async (e) => {
+    e.preventDefault();
+    setRoomError("");
+    if (!ackRisk) {
+      setRoomError("Please acknowledge the risk notice before creating a room.");
+      return;
+    }
+    const parsedTime = new Date(expiryDateTime).getTime();
+    const bounds = getRoomExpiryBounds();
+    if (!expiryDateTime || Number.isNaN(parsedTime)) {
+      setRoomError("Please select a valid expiry date and time.");
+      return;
+    }
+    if (parsedTime <= bounds.minMs) {
+      setRoomError("Expiry must be strictly more than 1 day (24 hours) in the future.");
+      return;
+    }
+    if (parsedTime > bounds.maxMs + 60 * 1000) {
+      setRoomError("Expiry cannot exceed 7 days in the future.");
+      return;
+    }
+
+    setRoomBusy(true);
+    try {
+      const res = await fetchWithTimeout(`${API}/rooms`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expires_at: new Date(parsedTime).toISOString(),
+          acknowledge_risk: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setRoomError(data.detail || "Failed to create room.");
+        return;
+      }
+      const session = {
+        room_id: data.room_id,
+        token: data.token,
+        expires_at: data.expires_at,
+      };
+      saveStoredRoomSession(session);
+      setActiveRoom(session);
+      setRoomFiles([]);
+      setCreatedCredentials({ room_id: data.room_id, code: data.code });
+      setAckRisk(false);
+      showToast("Private room created!");
+    } catch {
+      setRoomError("Network error while creating room.");
+    } finally {
+      setRoomBusy(false);
+    }
+  };
+
+  const handleOpenRoom = async (e) => {
+    e.preventDefault();
+    setRoomError("");
+    const code = openRoomCodeInput.trim().toUpperCase();
+    if (!code) {
+      setRoomError("Enter your 6-character code.");
+      return;
+    }
+
+    setRoomBusy(true);
+    try {
+      const headers = { "Content-Type": "application/json" };
+      const existing = activeRoomRef.current || readStoredRoomSession();
+      if (existing?.token) headers["X-Room-Token"] = existing.token;
+      if (existing?.room_id) headers["X-Room-Session"] = existing.room_id;
+
+      const res = await fetchWithTimeout(`${API}/rooms/open`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ code }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setRoomError(data.detail || "Failed to open room.");
+        if (data.wiped) {
+          clearStaleRoomSession();
+        }
+        return;
+      }
+      const session = {
+        room_id: data.room_id,
+        token: data.token,
+        expires_at: data.expires_at,
+      };
+      saveStoredRoomSession(session);
+      setActiveRoom(session);
+      setCreatedCredentials(null);
+      setOpenRoomCodeInput("");
+
+      const filesRes = await fetchWithTimeout(`${API}/rooms/${encodeURIComponent(data.room_id)}/files`, {
+        headers: { "X-Room-Token": data.token },
+      });
+      if (filesRes.ok) {
+        const filesData = await filesRes.json();
+        setRoomFiles(Array.isArray(filesData.files) ? filesData.files : []);
+      } else {
+        setRoomFiles([]);
+      }
+      showToast("Private room unlocked");
+    } catch {
+      setRoomError("Network error while opening room.");
+    } finally {
+      setRoomBusy(false);
+    }
+  };
+
+  const clearStaleRoomSession = () => {
+    saveStoredRoomSession(null);
+    setActiveRoom(null);
+    setRoomFiles([]);
+    setCreatedCredentials(null);
+    setPreviewFile(null);
+  };
+
+  const leaveRoom = async () => {
+    const current = activeRoomRef.current;
+    clearStaleRoomSession();
+    setRoomError("");
+    if (current) {
+      try {
+        await fetchWithTimeout(`${API}/rooms/${encodeURIComponent(current.room_id)}/close`, {
+          method: "POST",
+          headers: { "X-Room-Token": current.token },
+        });
+      } catch {
+        // Ignore close errors
+      }
+    }
+  };
+
+  const deleteRoomFile = async (filename) => {
+    const current = activeRoomRef.current;
+    if (!current) return;
+    try {
+      const res = await fetch(`${API}/rooms/${encodeURIComponent(current.room_id)}/files/${encodeURIComponent(filename)}`, {
+        method: "DELETE",
+        headers: { "X-Room-Token": current.token },
+      });
+      if (res.status === 401 || res.status === 404) {
+        clearStaleRoomSession();
+        setRoomError("Room session expired or room was wiped.");
+        return;
+      }
+      if (!res.ok) throw new Error();
+      setRoomFiles((prev) => prev.filter((f) => f.filename !== filename));
+      showToast("File removed from room");
+    } catch {
+      showToast("Failed to remove room file", "error");
+    }
+  };
+
+  const clearRoomFiles = async () => {
+    const current = activeRoomRef.current;
+    if (!current || !window.confirm("Clear all files in this room?")) return;
+    try {
+      const res = await fetch(`${API}/rooms/${encodeURIComponent(current.room_id)}/files`, {
+        method: "DELETE",
+        headers: { "X-Room-Token": current.token },
+      });
+      if (res.status === 401 || res.status === 404) {
+        clearStaleRoomSession();
+        setRoomError("Room session expired or room was wiped.");
+        return;
+      }
+      if (!res.ok) throw new Error();
+      setRoomFiles([]);
+      showToast("Room files cleared");
+    } catch {
+      showToast("Failed to clear room files", "error");
+    }
+  };
+
   const uploadRef = useRef(null);
 
   const uploadFiles = async (fileList) => {
     const items = Array.from(fileList || []);
     if (!items.length) return;
+    const targetRoom = roomPanelOpen ? activeRoomRef.current : null;
 
     const startedAt = Date.now();
     const totalBytes = items.reduce((sum, f) => sum + (f.size || 0), 0);
@@ -364,13 +701,28 @@ export default function App() {
       setUploadItems([]);
       if (xhr.status >= 200 && xhr.status < 300) {
         showToast(`${items.length} file(s) sent!`);
-        fetch(`${API}/files`)
-          .then((response) => response.json())
-          .then((uploadedFiles) => setFiles(uploadedFiles))
-          .catch(() => {});
+        if (targetRoom) {
+          fetch(`${API}/rooms/${encodeURIComponent(targetRoom.room_id)}/files`, {
+            headers: { "X-Room-Token": targetRoom.token },
+          })
+            .then((response) => (response.ok ? response.json() : null))
+            .then((data) => {
+              if (data && Array.isArray(data.files)) setRoomFiles(data.files);
+            })
+            .catch(() => {});
+        } else {
+          fetch(`${API}/files`)
+            .then((response) => response.json())
+            .then((uploadedFiles) => setFiles(uploadedFiles))
+            .catch(() => {});
+        }
       } else {
         let msg = "Upload failed";
         try { msg = JSON.parse(xhr.responseText).detail || msg; } catch (e) {}
+        if (targetRoom && (xhr.status === 401 || xhr.status === 404)) {
+          clearStaleRoomSession();
+          setRoomError(msg);
+        }
         showToast(msg, "error");
       }
     };
@@ -391,7 +743,12 @@ export default function App() {
       showToast("Upload cancelled", "error");
     };
 
-    xhr.open("POST", `${API}/upload`);
+    if (targetRoom) {
+      xhr.open("POST", `${API}/rooms/${encodeURIComponent(targetRoom.room_id)}/upload`);
+      xhr.setRequestHeader("X-Room-Token", targetRoom.token);
+    } else {
+      xhr.open("POST", `${API}/upload`);
+    }
     xhr.setRequestHeader("Idempotency-Key", createClientId());
     xhr.send(form);
   };
@@ -406,6 +763,8 @@ export default function App() {
   useEffect(() => {
     const onPaste = (e) => {
       if (["TEXTAREA", "INPUT"].includes(document.activeElement?.tagName)) return;
+      if (devtoolsBlockedRef.current) return;
+      if (roomPanelOpen && !activeRoomRef.current) return;
       const pasted = e.clipboardData?.files;
       if (pasted && pasted.length) {
         e.preventDefault();
@@ -414,7 +773,7 @@ export default function App() {
     };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, []);
+  }, [roomPanelOpen]);
 
   const shareHost = window.location.host || "droplink.app";
 
@@ -497,7 +856,15 @@ export default function App() {
             <span>{uploading ? "Uploading…" : connected ? "Live" : "Reconnecting…"}</span>
           </div>
           {!uploading && (
-            <button className="btn-outline" onClick={copyLink}>Copy link</button>
+            <div className="header-actions">
+              <button className="btn-outline copy-link-btn" onClick={copyLink}>Copy link</button>
+              <button
+                className={`btn-outline room-toggle-btn ${roomPanelOpen ? "room-btn-active" : ""}`}
+                onClick={toggleRoomPanel}
+              >
+                Room
+              </button>
+            </div>
           )}
         </header>
 
@@ -715,7 +1082,294 @@ export default function App() {
         <div className={`toast ${toast.type}`}>{toast.msg}</div>
       )}
 
-      {previewFile && (
+      {roomPanelOpen && !uploading && (
+        <div className="room-overlay" role="dialog" aria-modal="true" aria-label="Private Room" onClick={() => setRoomPanelOpen(false)}>
+          <div className="room-overlay-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="room-panel-top">
+              <div>
+                <h2 className="room-title">Private Room</h2>
+                <p className="room-sub">
+                  Temporary code-protected space. No public listing, no share links.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-icon-ghost room-close-btn"
+                aria-label="Close room"
+                onClick={() => setRoomPanelOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="room-overlay-body">
+              <div className="room-notice" role="alert">
+                <strong>Notice:</strong> Do not keep sensitive, confidential, or personal data here.
+                Files are temporary, wiped on expiry or on the 4th wrong code attempt, and used at your own risk.
+              </div>
+
+              {devtoolsBlocked && roomGuardActive ? (
+                <div className="room-blocked-card">
+                  <h2>Room Access Paused</h2>
+                  <p>
+                    Developer Tools / Inspect was detected. Close Developer Tools to unlock or view this room.
+                  </p>
+                </div>
+              ) : activeRoom ? (
+                <div className="room-workspace">
+                  <div className="room-active-bar">
+                    <div className="room-active-meta">
+                      <span className="room-id-pill">Private Room · Unlocked</span>
+                      <span className="file-meta">
+                        Expires {new Date(activeRoom.expires_at * 1000).toLocaleString()}
+                      </span>
+                    </div>
+                    <button className="btn-outline danger" onClick={leaveRoom}>
+                      Lock / Leave Room
+                    </button>
+                  </div>
+
+                  {createdCredentials && createdCredentials.room_id === activeRoom.room_id && (
+                    <div className="room-credentials-card">
+                      <div className="room-credentials-info">
+                        <div>
+                          <span className="room-cred-label">6-Char Access Code</span>
+                          <code className="room-cred-value room-code-highlight">{createdCredentials.code}</code>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-outline"
+                          onClick={() => copyText(createdCredentials.code, "Code copied!")}
+                        >
+                          Copy code
+                        </button>
+                      </div>
+                      <p className="room-cred-warn">
+                        Save this code now — it is not stored in plaintext and will not be shown again.
+                      </p>
+                      <button
+                        type="button"
+                        className="btn-outline"
+                        onClick={() => setCreatedCredentials(null)}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
+                  <div
+                    className={`dropzone ${dragging ? "dragging" : ""}`}
+                    onDrop={onDrop}
+                    onDragOver={onDragOver}
+                    onDragLeave={onDragLeave}
+                    onClick={() => roomFileInputRef.current.click()}
+                  >
+                    <input
+                      ref={roomFileInputRef}
+                      type="file"
+                      multiple
+                      style={{ display: "none" }}
+                      onChange={(e) => {
+                        uploadFiles(e.target.files);
+                        e.target.value = "";
+                      }}
+                    />
+                    <div className="drop-circle"><ArrowTrayIcon /></div>
+                    <p className="drop-title drop-title-desktop">Drop files into this private room</p>
+                    <p className="drop-title drop-title-mobile">Tap to choose files</p>
+                    <p className="drop-hint">or click to browse · paste with Ctrl+V · scoped to this room</p>
+                  </div>
+
+                  <div className="divider" />
+
+                  <section className="files-section">
+                    {roomFiles.length > 0 && (
+                      <div className="section-bar">
+                        <span className="section-heading">
+                          Room Files <span className="count-badge">{roomFiles.length}</span>
+                        </span>
+                        <button className="btn-outline danger" onClick={clearRoomFiles}>Clear all</button>
+                      </div>
+                    )}
+
+                    {roomFiles.length === 0 ? (
+                      <div className="empty">No files in this room yet. Drop files above to upload.</div>
+                    ) : (
+                      <div>
+                        {groupFiles(roomFiles).map((g) => {
+                          const zipUrl = `${API}/rooms/${encodeURIComponent(activeRoom.room_id)}/download-zip/${g.batch}?token=${encodeURIComponent(activeRoom.token)}`;
+                          return (
+                            <div className="batch" key={g.batch}>
+                              <div className="batch-header">
+                                <div className="batch-title-wrap">
+                                  <span className="batch-title">{dayLabel(g.ts)} · {formatTime(g.ts)}</span>
+                                  <span className="count-badge">
+                                    {g.files.length} {g.files.length === 1 ? "file" : "files"}
+                                  </span>
+                                </div>
+                                {g.files.length > 1 && (
+                                  <>
+                                    <a className="zip-pill" href={zipUrl} download>DOWNLOAD ZIP</a>
+                                    <a className="zip-mobile-link" href={zipUrl} download>ZIP ALL</a>
+                                  </>
+                                )}
+                              </div>
+                              <div className="file-list">
+                                {g.files.map((f) => {
+                                  const dlUrl = `${API}/rooms/${encodeURIComponent(activeRoom.room_id)}/download/${encodeURIComponent(f.filename)}?token=${encodeURIComponent(activeRoom.token)}`;
+                                  return (
+                                    <div className="file-card" key={f.filename}>
+                                      <div className="ext-tile">{getExtBadge(f.extension, f.name)}</div>
+                                      <div className="file-info">
+                                        <span className="file-name">{f.name}</span>
+                                        <span className="file-meta">{formatSize(f.size)}</span>
+                                      </div>
+                                      <div className="file-actions">
+                                        {IMAGE_EXTS.has(f.extension) && (
+                                          <button
+                                            className="btn-icon-ghost preview-btn"
+                                            aria-label={`Preview ${f.name}`}
+                                            onClick={() => setPreviewFile({ ...f, url: dlUrl })}
+                                          >
+                                            👁
+                                          </button>
+                                        )}
+                                        <a
+                                          className="btn-lime-sq"
+                                          aria-label={`Download ${f.name}`}
+                                          href={dlUrl}
+                                          download
+                                        >
+                                          <ArrowTrayIcon />
+                                        </a>
+                                        <button
+                                          className="btn-icon-ghost del"
+                                          aria-label={`Delete ${f.name}`}
+                                          onClick={() => deleteRoomFile(f.filename)}
+                                        >
+                                          ✕
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                </div>
+              ) : (
+                <div className="room-auth-card">
+                  <div className="room-tabs" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={roomTab === "create"}
+                      className={`room-tab ${roomTab === "create" ? "active" : ""}`}
+                      onClick={() => {
+                        setRoomTab("create");
+                        setRoomError("");
+                      }}
+                    >
+                      Create Room
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={roomTab === "open"}
+                      className={`room-tab ${roomTab === "open" ? "active" : ""}`}
+                      onClick={() => {
+                        setRoomTab("open");
+                        setRoomError("");
+                      }}
+                    >
+                      Open Room
+                    </button>
+                  </div>
+
+                  {roomError && <div className="room-error">{roomError}</div>}
+
+                  {roomTab === "create" ? (
+                    <form className="room-form" onSubmit={handleCreateRoom}>
+                      <div className="room-field">
+                        <span>Expiry (must be &gt; 1 day, up to 7 days)</span>
+                        <div className="room-presets">
+                          {ROOM_DAY_PRESETS.map((d) => (
+                            <button
+                              type="button"
+                              key={d}
+                              className={`room-preset-btn ${expiryDaysPreset === d ? "active" : ""}`}
+                              onClick={() => selectExpiryPreset(d)}
+                            >
+                              {d} days
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          type="datetime-local"
+                          className="room-input"
+                          aria-label="Room expiry date and time"
+                          min={getRoomExpiryBounds().min}
+                          max={getRoomExpiryBounds().max}
+                          value={expiryDateTime}
+                          onChange={(e) => {
+                            setExpiryDaysPreset(null);
+                            setExpiryDateTime(e.target.value);
+                          }}
+                          required
+                        />
+                      </div>
+
+                      <label className="room-checkbox">
+                        <input
+                          type="checkbox"
+                          checked={ackRisk}
+                          onChange={(e) => setAckRisk(e.target.checked)}
+                        />
+                        <span>
+                          I understand sensitive/personal data must not be stored here and use is at my own risk.
+                        </span>
+                      </label>
+
+                      <button type="submit" className="btn-lime-pill" disabled={roomBusy}>
+                        {roomBusy ? "Creating..." : "Create Room"}
+                      </button>
+                    </form>
+                  ) : (
+                    <form className="room-form" onSubmit={handleOpenRoom}>
+                      <label className="room-field">
+                        <span>6-Character Access Code</span>
+                        <input
+                          type="text"
+                          className="room-input room-code-input"
+                          placeholder="Paste 6-character code"
+                          value={openRoomCodeInput}
+                          onChange={(e) => setOpenRoomCodeInput(e.target.value.toUpperCase())}
+                          maxLength={6}
+                          required
+                        />
+                      </label>
+
+                      <p className="room-attempt-hint">
+                        Warning: On the 4th wrong attempt, access is locked and any session-bound room data is permanently wiped.
+                      </p>
+
+                      <button type="submit" className="btn-lime-pill" disabled={roomBusy}>
+                        {roomBusy ? "Unlocking..." : "Open Room"}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {previewFile && !(devtoolsBlocked && roomPanelOpen && roomGuardActive) && (
         <div className="preview-overlay" onClick={() => setPreviewFile(null)}>
           <div className="preview-modal" onClick={(e) => e.stopPropagation()}>
             <div className="preview-header">

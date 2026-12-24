@@ -40,6 +40,7 @@ describe("DropLink App", () => {
 
   beforeEach(() => {
     MockWebSocket.instances = [];
+    window.sessionStorage.clear();
     global.WebSocket = MockWebSocket;
     global.IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -582,5 +583,301 @@ describe("DropLink App", () => {
       });
       document.execCommand = origExecCommand;
     }
+  });
+
+  test("Room button opens overlay over homepage without Room ID input or Copy link inside overlay", async () => {
+    await renderApp();
+    const initialHref = window.location.href;
+    const roomBtn = Array.from(container.querySelectorAll("header button"))
+      .find((b) => b.textContent.trim() === "Room");
+    expect(roomBtn).toBeDefined();
+
+    await act(async () => {
+      roomBtn.click();
+    });
+
+    expect(window.location.href).toBe(initialHref);
+    // Homepage stays rendered underneath with Copy link untouched
+    expect(container.querySelector("main .hero-title")).not.toBeNull();
+    expect(container.querySelector("main .link-bar")).not.toBeNull();
+    expect(container.querySelector("header")?.textContent).toContain("Copy link");
+
+    const overlay = container.querySelector(".room-overlay");
+    expect(overlay).not.toBeNull();
+    expect(overlay.textContent).toContain("Create Room");
+    expect(overlay.textContent).toContain("Open Room");
+    expect(overlay.textContent).toContain("Do not keep sensitive, confidential, or personal data here");
+    expect(overlay.textContent).not.toContain("Back to Public");
+    const overlayCopyLinkBtns = Array.from(overlay.querySelectorAll("button"))
+      .filter((b) => b.textContent.includes("Copy link"));
+    expect(overlayCopyLinkBtns).toHaveLength(0);
+    // No Room Name / ID input on Create Room
+    expect(overlay.textContent).not.toContain("Room Name / ID");
+
+    // Submitting without risk acknowledgment shows validation error
+    const createForm = overlay.querySelector(".room-form");
+    await act(async () => {
+      createForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(overlay.querySelector(".room-error").textContent).toContain("acknowledge the risk notice");
+
+    // Check risk acknowledgment and submit
+    const checkbox = overlay.querySelector(".room-checkbox input[type='checkbox']");
+    await act(async () => {
+      checkbox.click();
+    });
+
+    global.fetch = jest.fn(() =>
+      Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            room_id: "room-auto99",
+            code: "A3K9MZ",
+            token: "tok-123",
+            expires_at: Math.floor(Date.now() / 1000) + 172800,
+          }),
+      })
+    );
+
+    await act(async () => {
+      createForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    expect(overlay.textContent).toContain("A3K9MZ");
+    expect(overlay.textContent).not.toContain("room-auto99");
+    expect(window.sessionStorage.getItem("droplink_active_room")).toContain("room-auto99");
+    expect(container.querySelector("main .link-bar")).not.toBeNull();
+  });
+
+  test("Open Room uses single 6-char code input and restores unlocked room from sessionStorage on refresh", async () => {
+    const futureExp = Math.floor(Date.now() / 1000) + 200000;
+    window.sessionStorage.setItem(
+      "droplink_active_room",
+      JSON.stringify({ room_id: "room-persisted", token: "tok-abc", expires_at: futureExp })
+    );
+
+    global.fetch = jest.fn((url) => {
+      if (url === "/rooms/room-persisted/files") {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              room_id: "room-persisted",
+              expires_at: futureExp,
+              files: [],
+            }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve([]) });
+    });
+
+    await renderApp();
+    const overlay = container.querySelector(".room-overlay");
+    expect(overlay).not.toBeNull();
+    expect(overlay.textContent).toContain("Private Room · Unlocked");
+
+    const origXhr = global.XMLHttpRequest;
+    const sentRequests = [];
+    global.XMLHttpRequest = class MockXHR {
+      constructor() {
+        this.upload = {};
+        this.headers = {};
+        this.status = 200;
+      }
+      open(method, url) {
+        this.method = method;
+        this.url = url;
+      }
+      setRequestHeader(k, v) {
+        this.headers[k] = v;
+      }
+      send() {
+        sentRequests.push(this);
+        if (this.onload) this.onload();
+      }
+    };
+
+    try {
+      const pasteEvent = new Event("paste", { bubbles: true, cancelable: true });
+      pasteEvent.clipboardData = {
+        files: [new File(["hello"], "clip.txt", { type: "text/plain" })],
+      };
+      await act(async () => {
+        window.dispatchEvent(pasteEvent);
+      });
+      expect(sentRequests).toHaveLength(1);
+      expect(sentRequests[0].url).toBe("/rooms/room-persisted/upload");
+      expect(sentRequests[0].headers["X-Room-Token"]).toBe("tok-abc");
+    } finally {
+      global.XMLHttpRequest = origXhr;
+    }
+  });
+
+  test("blocks Open Room and unlocked room when DevTools shortcut is triggered", async () => {
+    await renderApp();
+    const roomBtn = Array.from(container.querySelectorAll("header button"))
+      .find((b) => b.textContent.trim() === "Room");
+    await act(async () => {
+      roomBtn.click();
+    });
+
+    const openTabBtn = Array.from(container.querySelectorAll(".room-tab"))
+      .find((b) => b.textContent.trim() === "Open Room");
+    await act(async () => {
+      openTabBtn.click();
+    });
+    const openInputs = container.querySelectorAll(".room-overlay .room-form input");
+    expect(openInputs).toHaveLength(1);
+    expect(container.querySelector(".room-code-input")).not.toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "F12", bubbles: true }));
+    });
+    expect(container.querySelector(".room-overlay").textContent).toContain("Room Access Paused");
+    expect(container.querySelector(".room-code-input")).toBeNull();
+  });
+
+  test("closes room overlay with X without affecting homepage, reopens unlocked room, and clears stale session on 401", async () => {
+    window.sessionStorage.setItem(
+      "droplink_active_room",
+      JSON.stringify({
+        room_id: "room-stale",
+        token: "tok-stale",
+        expires_at: Math.floor(Date.now() / 1000) + 172800,
+      })
+    );
+
+    global.fetch = jest.fn((url, opts) => {
+      if (url === "/files") {
+        return Promise.resolve({ ok: true, json: async () => [] });
+      }
+      if (url === "/rooms/room-stale/files" && (!opts || !opts.method || opts.method === "GET")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            room_id: "room-stale",
+            expires_at: Math.floor(Date.now() / 1000) + 172800,
+            files: [{ filename: "1_abc_secret.txt", name: "secret.txt", size: 5, extension: ".txt", uploaded_at: 1700000000, batch: "1" }],
+          }),
+        });
+      }
+      if (url.startsWith("/rooms/room-stale/files/") && opts?.method === "DELETE") {
+        return Promise.resolve({ ok: false, status: 401 });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+
+    await renderApp();
+    expect(container.querySelector(".room-overlay").textContent).toContain("Private Room · Unlocked");
+
+    const closeBtn = container.querySelector('button[aria-label="Close room"]');
+    expect(closeBtn).not.toBeNull();
+    await act(async () => {
+      closeBtn.click();
+    });
+    expect(container.querySelector(".room-overlay")).toBeNull();
+    expect(container.querySelector("header")?.textContent).toContain("Copy link");
+    expect(container.querySelector("main .link-bar")).not.toBeNull();
+
+    const roomBtn = Array.from(container.querySelectorAll("header button"))
+      .find((b) => b.textContent.trim() === "Room");
+    await act(async () => {
+      roomBtn.click();
+    });
+    expect(container.querySelector(".room-overlay").textContent).toContain("Private Room · Unlocked");
+    const delBtn = container.querySelector('button[aria-label="Delete secret.txt"]');
+    await act(async () => {
+      delBtn.click();
+    });
+    expect(window.sessionStorage.getItem("droplink_active_room")).toBeNull();
+    expect(container.querySelector(".room-tabs")).not.toBeNull();
+  });
+
+  test("submits Open Room with single 6-char code and clears session on wiped 403", async () => {
+    await renderApp();
+    const roomBtn = Array.from(container.querySelectorAll("header button"))
+      .find((b) => b.textContent.trim() === "Room");
+    await act(async () => {
+      roomBtn.click();
+    });
+
+    const openTabBtn = Array.from(container.querySelectorAll(".room-tab"))
+      .find((b) => b.textContent.trim() === "Open Room");
+    await act(async () => {
+      openTabBtn.click();
+    });
+
+    const codeInput = container.querySelector(".room-code-input");
+    expect(codeInput).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setter.call(codeInput, "a3k9mz");
+      codeInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const fetchCalls = [];
+    global.fetch = jest.fn((url, opts) => {
+      fetchCalls.push({ url, opts });
+      if (url === "/rooms/open") {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            room_id: "room-unlocked1",
+            token: "tok-unlocked",
+            expires_at: Math.floor(Date.now() / 1000) + 172800,
+          }),
+        });
+      }
+      if (url === "/rooms/room-unlocked1/files") {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ room_id: "room-unlocked1", expires_at: Math.floor(Date.now() / 1000) + 172800, files: [] }),
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+
+    const openForm = container.querySelector(".room-overlay .room-form");
+    await act(async () => {
+      openForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+
+    const openCall = fetchCalls.find((c) => c.url === "/rooms/open");
+    expect(openCall).toBeDefined();
+    expect(JSON.parse(openCall.opts.body)).toEqual({ code: "A3K9MZ" });
+    expect(container.querySelector(".room-overlay").textContent).toContain("Private Room · Unlocked");
+    expect(window.sessionStorage.getItem("droplink_active_room")).toContain("room-unlocked1");
+
+    // Lock / Leave Room and test 4th-attempt wiped response
+    const leaveBtn = Array.from(container.querySelectorAll(".room-overlay button"))
+      .find((b) => b.textContent.includes("Lock / Leave Room"));
+    await act(async () => {
+      leaveBtn.click();
+    });
+    expect(window.sessionStorage.getItem("droplink_active_room")).toBeNull();
+
+    const openTabBtn2 = Array.from(container.querySelectorAll(".room-tab"))
+      .find((b) => b.textContent.trim() === "Open Room");
+    await act(async () => {
+      openTabBtn2.click();
+    });
+    const codeInput2 = container.querySelector(".room-code-input");
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+      setter.call(codeInput2, "000000");
+      codeInput2.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    global.fetch = jest.fn(() =>
+      Promise.resolve({
+        ok: false,
+        status: 403,
+        json: async () => ({ detail: "4th wrong attempt: wiped", wiped: true, locked: true }),
+      })
+    );
+    await act(async () => {
+      container.querySelector(".room-overlay .room-form").dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector(".room-error").textContent).toContain("4th wrong attempt: wiped");
   });
 });
