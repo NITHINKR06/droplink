@@ -577,12 +577,69 @@ export default function App() {
     }
   };
 
+  const closePreview = () => {
+    setPreviewFile((prev) => {
+      if (prev?.isObjectUrl && prev?.url) {
+        URL.revokeObjectURL(prev.url);
+      }
+      return null;
+    });
+  };
+
   const clearStaleRoomSession = () => {
     saveStoredRoomSession(null);
     setActiveRoom(null);
     setRoomFiles([]);
     setCreatedCredentials(null);
-    setPreviewFile(null);
+    closePreview();
+  };
+
+  const downloadRoomResource = async (url, downloadName) => {
+    const current = activeRoomRef.current;
+    if (!current) return;
+    try {
+      const res = await fetchWithTimeout(url, {
+        headers: { "X-Room-Token": current.token },
+      });
+      if (res.status === 401 || res.status === 404) {
+        clearStaleRoomSession();
+        setRoomError("Room session expired or room was wiped.");
+        return;
+      }
+      if (!res.ok) throw new Error();
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = downloadName || "download";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch {
+      showToast("Failed to download room file", "error");
+    }
+  };
+
+  const openRoomPreview = async (file, dlUrl) => {
+    const current = activeRoomRef.current;
+    if (!current) return;
+    try {
+      const res = await fetchWithTimeout(dlUrl, {
+        headers: { "X-Room-Token": current.token },
+      });
+      if (res.status === 401 || res.status === 404) {
+        clearStaleRoomSession();
+        setRoomError("Room session expired or room was wiped.");
+        return;
+      }
+      if (!res.ok) throw new Error();
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      setPreviewFile({ ...file, url: objectUrl, downloadUrl: dlUrl, isObjectUrl: true });
+    } catch {
+      showToast("Failed to load room preview", "error");
+    }
   };
 
   const leaveRoom = async () => {
@@ -1197,7 +1254,8 @@ export default function App() {
                     ) : (
                       <div>
                         {groupFiles(roomFiles).map((g) => {
-                          const zipUrl = `${API}/rooms/${encodeURIComponent(activeRoom.room_id)}/download-zip/${g.batch}?token=${encodeURIComponent(activeRoom.token)}`;
+                          const zipUrl = `${API}/rooms/${encodeURIComponent(activeRoom.room_id)}/download-zip/${g.batch}`;
+                          const zipName = `droplink-${activeRoom.room_id}-${g.batch}.zip`;
                           return (
                             <div className="batch" key={g.batch}>
                               <div className="batch-header">
@@ -1209,14 +1267,14 @@ export default function App() {
                                 </div>
                                 {g.files.length > 1 && (
                                   <>
-                                    <a className="zip-pill" href={zipUrl} download>DOWNLOAD ZIP</a>
-                                    <a className="zip-mobile-link" href={zipUrl} download>ZIP ALL</a>
+                                    <button type="button" className="zip-pill" onClick={() => downloadRoomResource(zipUrl, zipName)}>DOWNLOAD ZIP</button>
+                                    <button type="button" className="zip-mobile-link" onClick={() => downloadRoomResource(zipUrl, zipName)}>ZIP ALL</button>
                                   </>
                                 )}
                               </div>
                               <div className="file-list">
                                 {g.files.map((f) => {
-                                  const dlUrl = `${API}/rooms/${encodeURIComponent(activeRoom.room_id)}/download/${encodeURIComponent(f.filename)}?token=${encodeURIComponent(activeRoom.token)}`;
+                                  const dlUrl = `${API}/rooms/${encodeURIComponent(activeRoom.room_id)}/download/${encodeURIComponent(f.filename)}`;
                                   return (
                                     <div className="file-card" key={f.filename}>
                                       <div className="ext-tile">{getExtBadge(f.extension, f.name)}</div>
@@ -1229,19 +1287,19 @@ export default function App() {
                                           <button
                                             className="btn-icon-ghost preview-btn"
                                             aria-label={`Preview ${f.name}`}
-                                            onClick={() => setPreviewFile({ ...f, url: dlUrl })}
+                                            onClick={() => openRoomPreview(f, dlUrl)}
                                           >
                                             👁
                                           </button>
                                         )}
-                                        <a
+                                        <button
+                                          type="button"
                                           className="btn-lime-sq"
                                           aria-label={`Download ${f.name}`}
-                                          href={dlUrl}
-                                          download
+                                          onClick={() => downloadRoomResource(dlUrl, f.name)}
                                         >
                                           <ArrowTrayIcon />
-                                        </a>
+                                        </button>
                                         <button
                                           className="btn-icon-ghost del"
                                           aria-label={`Delete ${f.name}`}
@@ -1370,11 +1428,11 @@ export default function App() {
       )}
 
       {previewFile && !(devtoolsBlocked && roomPanelOpen && roomGuardActive) && (
-        <div className="preview-overlay" onClick={() => setPreviewFile(null)}>
+        <div className="preview-overlay" onClick={closePreview}>
           <div className="preview-modal" onClick={(e) => e.stopPropagation()}>
             <div className="preview-header">
               <span className="file-name">{previewFile.name}</span>
-              <button className="btn-icon-ghost preview-close" onClick={() => setPreviewFile(null)}>✕</button>
+              <button className="btn-icon-ghost preview-close" onClick={closePreview}>✕</button>
             </div>
             <img
               className="preview-image"
@@ -1382,13 +1440,23 @@ export default function App() {
               alt={previewFile.name}
             />
             <div className="preview-footer">
-              <a
-                className="btn-lime-pill"
-                href={previewFile.url || `${API}/download/${encodeURIComponent(previewFile.filename)}`}
-                download
-              >
-                Download
-              </a>
+              {previewFile.downloadUrl ? (
+                <button
+                  type="button"
+                  className="btn-lime-pill"
+                  onClick={() => downloadRoomResource(previewFile.downloadUrl, previewFile.name)}
+                >
+                  Download
+                </button>
+              ) : (
+                <a
+                  className="btn-lime-pill"
+                  href={previewFile.url || `${API}/download/${encodeURIComponent(previewFile.filename)}`}
+                  download
+                >
+                  Download
+                </a>
+              )}
             </div>
           </div>
         </div>

@@ -306,8 +306,8 @@ def get_room_files(rdir: Path) -> list[dict]:
     return files
 
 
-def require_room_token(room_id: str, request: Request, token_query: str | None = None) -> tuple[Path, dict]:
-    token = (request.headers.get("x-room-token") or token_query or "").strip()
+def require_room_token(room_id: str, request: Request) -> tuple[Path, dict]:
+    token = (request.headers.get("x-room-token") or "").strip()
     if not token:
         raise HTTPException(status_code=401, detail="Room session token required.")
     info = _room_tokens.get(token)
@@ -921,9 +921,9 @@ async def upload_room_files(room_id: str, request: Request, files: List[UploadFi
 
 
 @app.get("/rooms/{room_id}/download/{filename}")
-async def download_room_file(room_id: str, filename: str, request: Request, token: str | None = None):
+async def download_room_file(room_id: str, filename: str, request: Request):
     global _download_bytes_total
-    rdir, _meta = require_room_token(room_id, request, token_query=token)
+    rdir, _meta = require_room_token(room_id, request)
     path = safe_room_path(rdir, filename)
     if not path or not is_active_file(path):
         return JSONResponse(status_code=404, content={"error": "File not found"})
@@ -934,9 +934,9 @@ async def download_room_file(room_id: str, filename: str, request: Request, toke
 
 
 @app.get("/rooms/{room_id}/download-zip/{batch}")
-async def download_room_zip(room_id: str, batch: str, request: Request, token: str | None = None):
+async def download_room_zip(room_id: str, batch: str, request: Request):
     global _download_bytes_total
-    rdir, _meta = require_room_token(room_id, request, token_query=token)
+    rdir, _meta = require_room_token(room_id, request)
     if not batch.isdigit():
         raise HTTPException(status_code=400, detail="Bad batch id")
     members = [f for f in rdir.iterdir() if is_active_file(f) and f.name.startswith(batch + "_")]
