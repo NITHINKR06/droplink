@@ -616,6 +616,44 @@ class DropLinkBackendTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(status, 400)
 
+    async def test_room_sets_and_authenticates_with_httponly_cookie(self):
+        status, resp_headers, body = await asgi_request(
+            "POST",
+            "/rooms",
+            body=json.dumps({"expiry_days": 2, "acknowledge_risk": True}).encode("utf-8"),
+            headers=[(b"content-type", b"application/json")],
+        )
+        self.assertEqual(status, 201)
+        created = json.loads(body)
+        room_id = created["room_id"]
+        set_cookie = resp_headers.get("set-cookie", "")
+        self.assertIn("droplink_room_token=", set_cookie)
+        self.assertIn("HttpOnly", set_cookie)
+        self.assertIn("SameSite=strict", set_cookie)
+
+        cookie_pair = set_cookie.split(";", 1)[0]
+        s_files, _, _ = await asgi_request(
+            "GET",
+            f"/rooms/{room_id}/files",
+            headers=[(b"cookie", cookie_pair.encode("utf-8"))],
+        )
+        self.assertEqual(s_files, 200)
+
+        s_close, close_headers, _ = await asgi_request(
+            "POST",
+            f"/rooms/{room_id}/close",
+            headers=[(b"cookie", cookie_pair.encode("utf-8"))],
+        )
+        self.assertEqual(s_close, 200)
+        self.assertIn("droplink_room_token=", close_headers.get("set-cookie", ""))
+
+        s_after, _, _ = await asgi_request(
+            "GET",
+            f"/rooms/{room_id}/files",
+            headers=[(b"cookie", cookie_pair.encode("utf-8"))],
+        )
+        self.assertEqual(s_after, 401)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -708,7 +708,8 @@ describe("DropLink App", () => {
       });
       expect(sentRequests).toHaveLength(1);
       expect(sentRequests[0].url).toBe("/rooms/room-persisted/upload");
-      expect(sentRequests[0].headers["X-Room-Token"]).toBe("tok-abc");
+      expect(sentRequests[0].withCredentials).toBe(true);
+      expect(JSON.parse(window.sessionStorage.getItem("droplink_active_room")).token).toBeUndefined();
     } finally {
       global.XMLHttpRequest = origXhr;
     }

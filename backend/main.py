@@ -61,6 +61,7 @@ ROOM_MAX_FAILED_ATTEMPTS = 4
 ROOM_LOCKOUT_SEC = 900
 ROOM_MIN_EXPIRY_SEC = 86400
 ROOM_MAX_EXPIRY_SEC = 7 * 86400
+ROOM_COOKIE_NAME = "droplink_room_token"
 _room_tokens: dict[str, dict] = {}
 _room_locks: dict[str, asyncio.Lock] = {}
 _room_open_attempts: dict[str, dict] = {}
@@ -306,8 +307,25 @@ def get_room_files(rdir: Path) -> list[dict]:
     return files
 
 
+def set_room_cookie(response: JSONResponse, token: str, expires_at: float, request: Request) -> None:
+    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
+    response.set_cookie(
+        key=ROOM_COOKIE_NAME,
+        value=token,
+        max_age=max(1, int(expires_at - time.time())),
+        httponly=True,
+        samesite="strict",
+        path="/rooms",
+        secure=is_https,
+    )
+
+
+def clear_room_cookie(response: JSONResponse) -> None:
+    response.delete_cookie(key=ROOM_COOKIE_NAME, path="/rooms")
+
+
 def require_room_token(room_id: str, request: Request, token_query: str | None = None) -> tuple[Path, dict]:
-    token = (request.headers.get("x-room-token") or token_query or "").strip()
+    token = (request.cookies.get(ROOM_COOKIE_NAME) or request.headers.get("x-room-token") or token_query or "").strip()
     if not token:
         raise HTTPException(status_code=401, detail="Room session token required.")
     info = _room_tokens.get(token)
@@ -757,7 +775,7 @@ async def create_room(request: Request):
         _room_tokens[token] = {"room_id": room_id, "expires_at": expires_at}
         _client_rooms[get_client_ip(request)].add(room_id)
 
-    return JSONResponse(
+    resp = JSONResponse(
         status_code=201,
         content={
             "room_id": room_id,
@@ -767,6 +785,8 @@ async def create_room(request: Request):
             "expires_at": expires_at,
         },
     )
+    set_room_cookie(resp, token, expires_at, request)
+    return resp
 
 
 @app.post("/rooms/open")
@@ -808,17 +828,14 @@ async def open_room_by_code(request: Request):
                 "count": count,
                 "locked_until": now + ROOM_LOCKOUT_SEC,
             }
-            session_token = (request.headers.get("x-room-token") or "").strip()
+            session_token = (request.cookies.get(ROOM_COOKIE_NAME) or request.headers.get("x-room-token") or "").strip()
             if session_token and session_token in _room_tokens:
                 bound_rid = _room_tokens[session_token].get("room_id")
                 if bound_rid:
                     wipe_room(bound_rid)
-            session_rid = (request.headers.get("x-room-session") or "").strip()
-            if session_rid and ROOM_ID_RE.match(session_rid):
-                wipe_room(session_rid)
             for bound_rid in list(_client_rooms.pop(client_ip, set())):
                 wipe_room(bound_rid)
-            return JSONResponse(
+            resp = JSONResponse(
                 status_code=403,
                 content={
                     "detail": "4th wrong attempt: access locked and room data has been permanently wiped.",
@@ -827,6 +844,8 @@ async def open_room_by_code(request: Request):
                     "attempts_remaining": 0,
                 },
             )
+            clear_room_cookie(resp)
+            return resp
         _room_open_attempts[client_ip] = {"count": count, "locked_until": 0.0}
         remaining = ROOM_MAX_FAILED_ATTEMPTS - count
         return JSONResponse(
@@ -851,20 +870,27 @@ async def open_room_by_code(request: Request):
         _room_tokens[token] = {"room_id": room_id, "expires_at": meta["expires_at"]}
         _client_rooms[client_ip].add(room_id)
 
-    return {
-        "room_id": room_id,
-        "token": token,
-        "created_at": meta["created_at"],
-        "expires_at": meta["expires_at"],
-    }
+    resp = JSONResponse(
+        status_code=200,
+        content={
+            "room_id": room_id,
+            "token": token,
+            "created_at": meta["created_at"],
+            "expires_at": meta["expires_at"],
+        },
+    )
+    set_room_cookie(resp, token, meta["expires_at"], request)
+    return resp
 
 
 @app.post("/rooms/{room_id}/close")
 async def close_room(room_id: str, request: Request):
-    token = (request.headers.get("x-room-token") or "").strip()
+    token = (request.cookies.get(ROOM_COOKIE_NAME) or request.headers.get("x-room-token") or "").strip()
     if token and token in _room_tokens and _room_tokens[token].get("room_id") == room_id:
         _room_tokens.pop(token, None)
-    return {"closed": True}
+    resp = JSONResponse(status_code=200, content={"closed": True})
+    clear_room_cookie(resp)
+    return resp
 
 
 @app.get("/rooms/{room_id}/files")
