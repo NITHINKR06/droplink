@@ -738,7 +738,7 @@ async def create_room(request: Request):
 
         code = generate_room_code(room_id, request)
         for _ in range(16):
-            if not find_room_by_code(code):
+            if not await asyncio.to_thread(find_room_by_code, code):
                 break
             code = generate_room_code(room_id, request)
         salt = secrets.token_hex(16)
@@ -800,7 +800,7 @@ async def open_room_by_code(request: Request):
         _room_open_attempts.pop(client_ip, None)
         attempt_state = None
 
-    match = find_room_by_code(code)
+    match = await asyncio.to_thread(find_room_by_code, code)
     if not match:
         count = int((attempt_state or {}).get("count", 0)) + 1
         if count >= ROOM_MAX_FAILED_ATTEMPTS:
