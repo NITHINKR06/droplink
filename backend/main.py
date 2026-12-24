@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
@@ -279,8 +280,36 @@ def hash_room_code(code: str, salt: str) -> str:
     ).hex()
 
 
+def _parse_ip(raw: str) -> str | None:
+    try:
+        return str(ipaddress.ip_address(raw.strip()))
+    except ValueError:
+        return None
+
+
 def get_client_ip(request: Request) -> str:
-    return request.client.host if request.client and request.client.host else "unknown"
+    peer = request.client.host if request.client and request.client.host else ""
+    peer_ip = _parse_ip(peer)
+    # Only trust forwarded headers when the immediate peer is a local/private reverse proxy.
+    is_trusted_proxy = False
+    if peer_ip:
+        addr = ipaddress.ip_address(peer_ip)
+        is_trusted_proxy = addr.is_private or addr.is_loopback or addr.is_link_local
+
+    if is_trusted_proxy:
+        for hdr in ("cf-connecting-ip", "x-real-ip"):
+            val = request.headers.get(hdr, "").strip()
+            parsed = _parse_ip(val) if val else None
+            if parsed:
+                return parsed
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            for part in xff.split(","):
+                parsed = _parse_ip(part)
+                if parsed:
+                    return parsed
+
+    return peer_ip or peer or "unknown"
 
 
 def find_room_by_code(code: str) -> tuple[str, Path, dict] | None:

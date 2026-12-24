@@ -616,6 +616,39 @@ class DropLinkBackendTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(status, 400)
 
+    async def test_room_proxy_headers_isolate_client_lockouts_and_wipes(self):
+        headers = [(b"content-type", b"application/json")]
+        user_a_hdrs = headers + [(b"cf-connecting-ip", b"203.0.113.10")]
+        user_b_hdrs = headers + [(b"x-forwarded-for", b"198.51.100.20, 10.0.0.1")]
+
+        s_a, _, body_a = await asgi_request(
+            "POST",
+            "/rooms",
+            body=json.dumps({"expiry_days": 2, "acknowledge_risk": True}).encode("utf-8"),
+            headers=user_a_hdrs,
+        )
+        self.assertEqual(s_a, 201)
+        room_a = json.loads(body_a)
+
+        # User B fails 4 times behind the same proxy peer (127.0.0.1)
+        for _ in range(4):
+            s_try, _, _ = await asgi_request(
+                "POST",
+                "/rooms/open",
+                body=json.dumps({"code": "WRONG1"}).encode("utf-8"),
+                headers=user_b_hdrs,
+            )
+        self.assertEqual(s_try, 403)
+
+        # User A must NOT be locked out or have their room wiped
+        s_open_a, _, _ = await asgi_request(
+            "POST",
+            "/rooms/open",
+            body=json.dumps({"code": room_a["code"]}).encode("utf-8"),
+            headers=user_a_hdrs,
+        )
+        self.assertEqual(s_open_a, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
