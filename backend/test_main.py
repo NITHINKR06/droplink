@@ -616,6 +616,30 @@ class DropLinkBackendTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(status, 400)
 
+    async def test_room_download_rejects_query_token(self):
+        status, _, body = await asgi_request(
+            "POST",
+            "/rooms",
+            body=json.dumps({"expiry_days": 2, "acknowledge_risk": True}).encode("utf-8"),
+            headers=[(b"content-type", b"application/json")],
+        )
+        self.assertEqual(status, 201)
+        created = json.loads(body)
+        room_id = created["room_id"]
+        token = created["token"]
+
+        s_dl, _, _ = await asgi_request(
+            "GET",
+            f"/rooms/{room_id}/download/secret.txt?token={token}",
+        )
+        self.assertEqual(s_dl, 401)
+
+        s_zip, _, _ = await asgi_request(
+            "GET",
+            f"/rooms/{room_id}/download-zip/123456?token={token}",
+        )
+        self.assertEqual(s_zip, 401)
+
 
 if __name__ == "__main__":
     unittest.main()
